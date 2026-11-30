@@ -306,10 +306,13 @@ def build_ai_request(
     prompt: str,
     context_lines: list[str],
     requester: str,
+    *,
+    bot_name: str = 'FudanBot',
 ) -> str:
     context = '\n'.join(context_lines) or '(no previous messages)'
+    pre_prompt = AI_PRE_PROMPT.replace('“FudanBot”', f'“{bot_name}”')
     return (
-        f"{AI_PRE_PROMPT}\n\n"
+        f"{pre_prompt}\n\n"
         f"previous 10 messages in the channel:\n{context}\n\n"
         f"the user asking this question: {requester}\n"
         f"the user input:\n{prompt}"
@@ -2514,7 +2517,17 @@ def main():
         parts.append(f"{secs}s")
         return ' '.join(parts)
 
-    def _format_status_report() -> str:
+    def _get_bot_display_name(guild: Optional[discord.Guild] = None) -> str:
+        if guild is not None:
+            me = getattr(guild, 'me', None)
+            if me is not None and getattr(me, 'display_name', None):
+                return me.display_name
+        bot_user = getattr(bot, 'user', None)
+        if bot_user is not None and getattr(bot_user, 'display_name', None):
+            return bot_user.display_name
+        return 'FudanBot'
+
+    def _format_status_report(guild: Optional[discord.Guild] = None) -> str:
         root_dir = Path(__file__).resolve().parent.parent
         version_str = 'unknown'
         try:
@@ -2539,9 +2552,10 @@ def main():
         hw_task = getattr(bot, '_homework_task', None)
         mon_running = mon_task is not None and not mon_task.done()
         hw_running = hw_task is not None and not hw_task.done()
+        bot_name = _get_bot_display_name(guild)
 
         return (
-            f"**📊 FudanBot 系統狀態**\n"
+            f"**📊 {bot_name} 系統狀態**\n"
             f"• **版本：** `{version_str}`\n"
             f"• **運行時間：** `{uptime}`（啟動於 `{bot._started_wall.strftime('%Y-%m-%d %H:%M:%S')}`）\n"
             f"• **Discord 延遲：** `{latency_ms} ms` | **已加入伺服器：** `{len(bot.guilds)}`\n"
@@ -2688,15 +2702,15 @@ def main():
         if not _is_config_admin(ctx.author):
             await ctx.send('僅設定中的管理員可使用此指令。')
             return
-        await ctx.send(_format_status_report())
+        await ctx.send(_format_status_report(ctx.guild))
 
 
-    @bot.tree.command(name='status', description='查看 FudanBot 運行狀態、版本與功能開關（僅限管理員）')
+    @bot.tree.command(name='status', description='查看機器人運行狀態、版本與功能開關（僅限管理員）')
     async def status_app_command(interaction: discord.Interaction):
         if not _is_config_admin(interaction.user):
             await interaction.response.send_message('僅設定中的管理員可使用此指令。', ephemeral=True)
             return
-        await interaction.response.send_message(_format_status_report(), ephemeral=True)
+        await interaction.response.send_message(_format_status_report(interaction.guild), ephemeral=True)
 
 
     @bot.command(name='update')
@@ -3237,12 +3251,13 @@ def main():
                 f"{interaction.user.display_name} "
                 f"(Discord user ID: {interaction.user.id})"
             )
+            bot_name = _get_bot_display_name(interaction.guild)
             prompt_for_ai = (
                 f"{prompt}\n\n[The user also attached an image: {image.filename}]"
                 if image is not None
                 else prompt
             )
-            request = build_ai_request(prompt_for_ai, context_lines, requester)
+            request = build_ai_request(prompt_for_ai, context_lines, requester, bot_name=bot_name)
             logger.info(
                 "AI request started: user=%s guild=%s channel=%s has_image=%s question=%s",
                 interaction.user.id,
@@ -3266,7 +3281,7 @@ def main():
             image_note = f"\n[附圖：{image.filename}]" if image is not None else ""
             response_text = (
                 f"**{interaction.user.display_name}說：**\n{prompt}{image_note}\n\n"
-                f"**FudanBot 回覆：**\n{answer}"
+                f"**{bot_name} 回覆：**\n{answer}"
             )
             chunks = split_ai_response(response_text)
             logger.info(
