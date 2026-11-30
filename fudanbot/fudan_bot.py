@@ -2443,6 +2443,106 @@ def main():
 
     bot = ApplicationBot(command_prefix=config.BOT_PREFIX, intents=intents)
     active_ai_requests: dict[int, asyncio.Task] = {}
+    bot._features = {
+        'broadcast': ENABLE_BROADCAST,
+        'homework': ENABLE_HOMEWORK,
+        'ai': ENABLE_AI,
+        'logging': ENABLE_DISCORD_LOGGING,
+    }
+
+    def _is_feature_enabled(name: str) -> bool:
+        return bool(bot._features.get(name, False))
+
+    def _is_config_admin(user) -> bool:
+        if OWNER_USER_ID > 0:
+            return getattr(user, 'id', None) == OWNER_USER_ID
+        perms = getattr(user, 'guild_permissions', None)
+        return bool(perms and perms.administrator)
+
+    def _feature_status_text() -> str:
+        labels = {
+            'broadcast': '廣播監控 (broadcast)',
+            'homework': '功課截圖 (homework)',
+            'ai': 'Gemini AI (ai)',
+            'logging': 'Discord 日誌 (logging)',
+        }
+        return '\n'.join(
+            f"• {label}: {'🟢 開啟 (ON)' if bot._features.get(key) else '🔴 關閉 (OFF)'}"
+            for key, label in labels.items()
+        )
+
+    def _persist_feature_flags() -> None:
+        try:
+            root_dir = Path(__file__).resolve().parent.parent
+            if str(root_dir) not in sys.path:
+                sys.path.insert(0, str(root_dir))
+            from config_schema import CONFIG_FILENAME, load_config_file, save_config_json
+
+            targets = [Path(__file__).with_name(CONFIG_FILENAME), root_dir / CONFIG_FILENAME]
+            existing = next((p for p in targets if p.is_file()), None)
+            current = load_config_file(existing) if existing else {}
+            current.update({
+                'ENABLE_BROADCAST': bool(bot._features['broadcast']),
+                'ENABLE_HOMEWORK': bool(bot._features['homework']),
+                'ENABLE_AI': bool(bot._features['ai']),
+                'ENABLE_DISCORD_LOGGING': bool(bot._features['logging']),
+            })
+            for target in targets:
+                if target.parent.is_dir():
+                    save_config_json(target, current)
+        except Exception:
+            logger.exception("Failed to persist feature flags to config file")
+
+    def _attach_discord_log_handler() -> None:
+        if getattr(bot, '_discord_log_handler', None) is not None:
+            return
+        try:
+            mod = importlib.import_module('discord_log_handler')
+            mod.setup(
+                bot,
+                channel_name=getattr(config, 'LOG_CHANNEL_NAME', 'bot-log'),
+                channel_id=getattr(config, 'LOG_CHANNEL_ID', 0),
+                owner_user_id=OWNER_USER_ID,
+            )
+        except Exception:
+            logger.exception("discord_log_handler.setup failed")
+
+    async def _apply_feature_toggle(feature_name: str, enabled: bool) -> None:
+        bot._features[feature_name] = enabled
+        if feature_name == 'broadcast':
+            if enabled:
+                await load_user_references(bot)
+                if not getattr(bot, '_monitor_task', None) or bot._monitor_task.done():
+                    bot._monitor_task = bot.loop.create_task(monitor_loop(bot))
+            else:
+                task = getattr(bot, '_monitor_task', None)
+                if task is not None and not task.done():
+                    task.cancel()
+                bot._monitor_task = None
+        elif feature_name == 'homework':
+            if enabled:
+                await load_homework_settings(bot)
+                if not getattr(bot, '_homework_task', None) or bot._homework_task.done():
+                    bot._homework_task = bot.loop.create_task(homework_scheduler(bot))
+            else:
+                task = getattr(bot, '_homework_task', None)
+                if task is not None and not task.done():
+                    task.cancel()
+                bot._homework_task = None
+        elif feature_name == 'ai':
+            if not enabled:
+                for uid, task in list(active_ai_requests.items()):
+                    if task is not None and not task.done():
+                        task.cancel()
+                    active_ai_requests.pop(uid, None)
+        elif feature_name == 'logging':
+            if enabled:
+                _attach_discord_log_handler()
+            handler = getattr(bot, '_discord_log_handler', None)
+            if handler is not None:
+                handler.enabled = enabled
+        _persist_feature_flags()
+        logger.info("Feature '%s' toggled to %s remotely", feature_name, enabled)
 
 
     @bot.event
@@ -2450,20 +2550,20 @@ def main():
         logger.info("Logged in as %s", bot.user)
         if not getattr(bot, '_heartbeat_task', None) or bot._heartbeat_task.done():
             bot._heartbeat_task = bot.loop.create_task(supervisor_heartbeat())
-        if ENABLE_HOMEWORK:
+        if _is_feature_enabled('homework'):
             await load_homework_settings(bot)
             if not getattr(bot, '_homework_task', None) or bot._homework_task.done():
                 bot._homework_task = bot.loop.create_task(homework_scheduler(bot))
-        if ENABLE_BROADCAST:
+        if _is_feature_enabled('broadcast'):
             await load_user_references(bot)
             if not getattr(bot, '_monitor_task', None) or bot._monitor_task.done():
                 bot._monitor_task = bot.loop.create_task(monitor_loop(bot))
         logger.info(
             "Bot ready (broadcast=%s, homework=%s, ai=%s, discord_logging=%s)",
-            ENABLE_BROADCAST,
-            ENABLE_HOMEWORK,
-            ENABLE_AI,
-            ENABLE_DISCORD_LOGGING,
+            bot._features['broadcast'],
+            bot._features['homework'],
+            bot._features['ai'],
+            bot._features['logging'],
         )
 
 
@@ -2493,418 +2593,537 @@ def main():
             await bot.close()
 
 
-    if ENABLE_BROADCAST:
-        @bot.command(name='setuserreference')
-        async def set_user_reference_cmd(ctx, *, names: str):
-            """Replace the invoking user's broadcast-reference alias list."""
-            reference_names = parse_user_reference_names(names)
-            if not reference_names:
-                await ctx.send('請提供姓名清單，例如: /setuserreference 王小明,小明,明哥')
-                return
-            await set_user_references(bot, ctx.author.id, names)
-            logger.info("User references replaced: names=%s user=%s", reference_names, ctx.author)
-            await ctx.send(f'已設定廣播通知名稱：{"、".join(reference_names)}')
+    @bot.command(name='feature')
+    async def feature_toggle_cmd(ctx, feature_name: str = 'status', state: str = 'status'):
+        """Admin command to view or remotely turn features on/off."""
+        if not _is_config_admin(ctx.author):
+            await ctx.send('僅設定中的管理員可使用此指令。')
+            return
+        fname = feature_name.strip().lower()
+        fstate = state.strip().lower()
+        if fname in ('status', 'list', ''):
+            await ctx.send(f"目前功能狀態：\n{_feature_status_text()}")
+            return
+        if fname not in ('broadcast', 'homework', 'ai', 'logging'):
+            await ctx.send('無效的功能名稱，請使用：`broadcast`、`homework`、`ai` 或 `logging`。')
+            return
+        if fstate in ('status', ''):
+            cur = '開啟 (ON)' if _is_feature_enabled(fname) else '關閉 (OFF)'
+            await ctx.send(f"功能 `{fname}` 目前狀態：{cur}")
+            return
+        if fstate not in ('on', 'off', 'true', 'false', '1', '0', 'enable', 'disable'):
+            await ctx.send('請指定 `on` 或 `off`，例如 `/feature ai off`。')
+            return
+        enabled = fstate in ('on', 'true', '1', 'enable')
+        await _apply_feature_toggle(fname, enabled)
+        await ctx.send(f"已將功能 `{fname}` 切換為 **{'開啟 (ON)' if enabled else '關閉 (OFF)'}**。\n\n{_feature_status_text()}")
 
 
-        @bot.command(name='broadcast')
-        async def broadcast_cmd(ctx, *, query: str = ''):
-            """Send a broadcast by number or search text."""
-            if not query.strip():
-                await ctx.send('請提供廣播編號或搜尋文字，例如: /broadcast 7 或 /broadcast 交通')
-                return
-            await send_broadcast_request(ctx.channel, query, bot)
-
-
-        @bot.tree.command(name='broadcast', description='用編號或文字搜尋廣播')
-        @app_commands.describe(query='輸入廣播編號，或輸入要搜尋的文字')
-        async def broadcast_app_command(interaction: discord.Interaction, query: str):
-            await interaction.response.defer()
-            if query.strip().isdigit():
-                await send_broadcast_request(interaction.channel, query, bot)
-                await interaction.delete_original_response()
-            else:
-                await send_broadcast_search_interaction(interaction, query, bot)
-
-
-        @bot.tree.command(name='setuserreference', description='設定廣播通知使用的姓名')
-        @app_commands.describe(names='輸入完整名稱清單，以逗號分隔，例如：王小明,小明,明哥')
-        async def set_user_reference_app_command(interaction: discord.Interaction, names: str):
-            reference_names = parse_user_reference_names(names)
-            if not reference_names:
-                await interaction.response.send_message('請提供至少一個姓名。', ephemeral=True)
-                return
-            await interaction.response.defer()
-            await set_user_references(bot, interaction.user.id, names)
-            logger.info("User references replaced: names=%s user=%s", reference_names, interaction.user)
-            await interaction.followup.send(
-                f'已設定廣播通知名稱：{"、".join(reference_names)}'
-            )
-
-
-    if ENABLE_HOMEWORK:
-        @bot.command(name='hsched', aliases=['sethomeworktime'])
-        async def set_homework_time_cmd(ctx, days: str, time_text: str):
-            """Set the global weekday/time for the homework screenshot."""
-            parsed = parse_homework_schedule(days, time_text)
-            if not parsed:
-                logger.warning("Rejected homework schedule from prefix command: days=%s time=%s", days, time_text)
-                await ctx.send('格式錯誤，請使用 /hsched 12345 17:30:00。')
-                return
-            normalized_days, normalized_time = parsed
-            settings = await get_homework_settings(bot)
-            settings.update({
-                'days': normalized_days,
-                'time': normalized_time,
-                'today_date': None,
-                'today_time': None,
-                'disabled_date': None,
-                'last_run_date': None,
-            })
-            await save_homework_settings(bot, settings)
-            logger.info("Homework weekly schedule set by %s: days=%s time=%s", ctx.author, normalized_days, normalized_time)
-            await ctx.send(f'功課截圖時間已設定為星期 {normalized_days} {normalized_time}（本機時間）。')
-
-
-        @bot.command(name='hoff', aliases=['homeworktempdisable'])
-        async def homework_temp_disable_cmd(ctx):
-            """Skip the configured homework screenshot for today only."""
-            settings = await get_homework_settings(bot)
-            settings['disabled_date'] = date.today().isoformat()
-            await save_homework_settings(bot, settings)
-            logger.info("Homework screenshot disabled for today by %s", ctx.author)
-            await ctx.send('今天的功課截圖已暫停。')
-
-
-        @bot.command(name='hon', aliases=['homeworkresume'])
-        async def homework_resume_cmd(ctx):
-            """Re-enable the homework screenshot for today."""
-            settings = await get_homework_settings(bot)
-            settings['disabled_date'] = None
-            await save_homework_settings(bot, settings)
-            logger.info("Homework screenshot resumed for today by %s", ctx.author)
-            await ctx.send('功課截圖已恢復。')
-
-
-        @bot.command(name='htoday')
-        async def set_homework_today_cmd(ctx, time_text: str):
-            """Temporarily override the homework screenshot time for today."""
-            parsed = parse_homework_schedule('1', time_text)
-            if not parsed:
-                await ctx.send('格式錯誤，請使用 /htoday 17:30:00。')
-                return
-            _, normalized_time = parsed
-            settings = await get_homework_settings(bot)
-            settings['today_date'] = date.today().isoformat()
-            settings['today_time'] = normalized_time
-            settings['disabled_date'] = None
-            settings['last_run_date'] = None
-            await save_homework_settings(bot, settings)
-            logger.info("Homework time override set by %s: date=%s time=%s", ctx.author, settings['today_date'], normalized_time)
-            await ctx.send(f'今天的功課截圖時間已暫時改為 {normalized_time}（本機時間）。')
-
-
-        @bot.command(name='htx')
-        async def cancel_homework_today_cmd(ctx):
-            """Cancel today's temporary override and restore the weekly schedule."""
-            settings = await get_homework_settings(bot)
-            settings['today_date'] = None
-            settings['today_time'] = None
-            settings['disabled_date'] = None
-            settings['last_run_date'] = None
-            await save_homework_settings(bot, settings)
-            logger.info("Homework time override cancelled by %s; weekly time=%s", ctx.author, settings.get('time'))
-            await ctx.send(f'今天的臨時功課時間已取消，恢復原排程 {settings.get("time", "未設定")}。')
-
-
-        @bot.command(name='hshow')
-        async def show_homework_schedule_cmd(ctx):
-            """Show the current homework screenshot schedule and today's state."""
-            settings = await get_homework_settings(bot)
-            logger.info("Homework schedule viewed by %s", ctx.author)
-            await ctx.send(f"目前功課截圖排程:\n{homework_schedule_status(settings)}")
-
-
-        @bot.command(name='hnow')
-        async def homework_now_cmd(ctx):
-            """Capture and send a one-time screenshot to this channel."""
-            try:
-                await send_homework_screen_to_channel(ctx.channel)
-            except Exception:
-                logger.exception("Immediate homework screenshot failed for %s", ctx.author)
-                await ctx.send('目前無法截取螢幕畫面。')
-
-
-        @bot.tree.command(name='hsched', description='設定每週功課截圖時間')
-        @app_commands.describe(
-            days='星期一到星期日使用 1 到 7，例如 12345 代表週一至週五',
-            time_text='時間格式：時:分:秒，例如 17:30:00',
+    @bot.tree.command(name='feature', description='遠端查看或開關機器人功能（僅限管理員）')
+    @app_commands.describe(feature='選擇要查看或切換的功能', state='開啟、關閉或查看狀態')
+    @app_commands.choices(
+        feature=[
+            app_commands.Choice(name='查看全部狀態 (status)', value='status'),
+            app_commands.Choice(name='校內廣播 (broadcast)', value='broadcast'),
+            app_commands.Choice(name='功課截圖 (homework)', value='homework'),
+            app_commands.Choice(name='Gemini AI (ai)', value='ai'),
+            app_commands.Choice(name='Discord 日誌 (logging)', value='logging'),
+        ],
+        state=[
+            app_commands.Choice(name='查看狀態 (status)', value='status'),
+            app_commands.Choice(name='開啟 (on)', value='on'),
+            app_commands.Choice(name='關閉 (off)', value='off'),
+        ],
+    )
+    async def feature_toggle_app_command(
+        interaction: discord.Interaction,
+        feature: str = 'status',
+        state: str = 'status',
+    ):
+        if not _is_config_admin(interaction.user):
+            await interaction.response.send_message('僅設定中的管理員可使用此指令。', ephemeral=True)
+            return
+        if feature == 'status' or state == 'status':
+            await interaction.response.send_message(f"目前功能狀態：\n{_feature_status_text()}", ephemeral=True)
+            return
+        enabled = state == 'on'
+        await interaction.response.defer(ephemeral=True)
+        await _apply_feature_toggle(feature, enabled)
+        await interaction.followup.send(
+            f"已將功能 `{feature}` 切換為 **{'開啟 (ON)' if enabled else '關閉 (OFF)'}**。\n\n{_feature_status_text()}",
+            ephemeral=True,
         )
-        async def set_homework_time_app_command(
-            interaction: discord.Interaction,
-            days: str,
-            time_text: str,
-        ):
-            parsed = parse_homework_schedule(days, time_text)
-            if not parsed:
-                logger.warning("Rejected homework schedule from application command: days=%s time=%s", days, time_text)
-                await interaction.response.send_message(
-                    '格式錯誤，請使用 /hsched 12345 17:30:00。',
-                    ephemeral=True,
-                )
-                return
-            await interaction.response.defer()
-            normalized_days, normalized_time = parsed
-            settings = await get_homework_settings(bot)
-            settings.update({
-                'days': normalized_days,
-                'time': normalized_time,
-                'today_date': None,
-                'today_time': None,
-                'disabled_date': None,
-                'last_run_date': None,
-            })
-            await save_homework_settings(bot, settings)
-            logger.info("Homework weekly schedule set by %s: days=%s time=%s", interaction.user, normalized_days, normalized_time)
-            await interaction.followup.send(
-                f'功課截圖時間已設定為星期 {normalized_days} {normalized_time}（本機時間）。'
+
+
+    @bot.command(name='setuserreference')
+    async def set_user_reference_cmd(ctx, *, names: str):
+        """Replace the invoking user's broadcast-reference alias list."""
+        if not _is_feature_enabled('broadcast'):
+            await ctx.send('廣播功能目前已由管理員關閉。')
+            return
+        reference_names = parse_user_reference_names(names)
+        if not reference_names:
+            await ctx.send('請提供姓名清單，例如: /setuserreference 王小明,小明,明哥')
+            return
+        await set_user_references(bot, ctx.author.id, names)
+        logger.info("User references replaced: names=%s user=%s", reference_names, ctx.author)
+        await ctx.send(f'已設定廣播通知名稱：{"、".join(reference_names)}')
+
+
+    @bot.command(name='broadcast')
+    async def broadcast_cmd(ctx, *, query: str = ''):
+        """Send a broadcast by number or search text."""
+        if not _is_feature_enabled('broadcast'):
+            await ctx.send('廣播功能目前已由管理員關閉。')
+            return
+        if not query.strip():
+            await ctx.send('請提供廣播編號或搜尋文字，例如: /broadcast 7 或 /broadcast 交通')
+            return
+        await send_broadcast_request(ctx.channel, query, bot)
+
+
+    @bot.tree.command(name='broadcast', description='用編號或文字搜尋廣播')
+    @app_commands.describe(query='輸入廣播編號，或輸入要搜尋的文字')
+    async def broadcast_app_command(interaction: discord.Interaction, query: str):
+        if not _is_feature_enabled('broadcast'):
+            await interaction.response.send_message('廣播功能目前已由管理員關閉。', ephemeral=True)
+            return
+        await interaction.response.defer()
+        if query.strip().isdigit():
+            await send_broadcast_request(interaction.channel, query, bot)
+            await interaction.delete_original_response()
+        else:
+            await send_broadcast_search_interaction(interaction, query, bot)
+
+
+    @bot.tree.command(name='setuserreference', description='設定廣播通知使用的姓名')
+    @app_commands.describe(names='輸入完整名稱清單，以逗號分隔，例如：王小明,小明,明哥')
+    async def set_user_reference_app_command(interaction: discord.Interaction, names: str):
+        if not _is_feature_enabled('broadcast'):
+            await interaction.response.send_message('廣播功能目前已由管理員關閉。', ephemeral=True)
+            return
+        reference_names = parse_user_reference_names(names)
+        if not reference_names:
+            await interaction.response.send_message('請提供至少一個姓名。', ephemeral=True)
+            return
+        await interaction.response.defer()
+        await set_user_references(bot, interaction.user.id, names)
+        logger.info("User references replaced: names=%s user=%s", reference_names, interaction.user)
+        await interaction.followup.send(
+            f'已設定廣播通知名稱：{"、".join(reference_names)}'
+        )
+
+
+    @bot.command(name='hsched', aliases=['sethomeworktime'])
+    async def set_homework_time_cmd(ctx, days: str, time_text: str):
+        """Set the global weekday/time for the homework screenshot."""
+        if not _is_feature_enabled('homework'):
+            await ctx.send('功課截圖功能目前已由管理員關閉。')
+            return
+        parsed = parse_homework_schedule(days, time_text)
+        if not parsed:
+            logger.warning("Rejected homework schedule from prefix command: days=%s time=%s", days, time_text)
+            await ctx.send('格式錯誤，請使用 /hsched 12345 17:30:00。')
+            return
+        normalized_days, normalized_time = parsed
+        settings = await get_homework_settings(bot)
+        settings.update({
+            'days': normalized_days,
+            'time': normalized_time,
+            'today_date': None,
+            'today_time': None,
+            'disabled_date': None,
+            'last_run_date': None,
+        })
+        await save_homework_settings(bot, settings)
+        logger.info("Homework weekly schedule set by %s: days=%s time=%s", ctx.author, normalized_days, normalized_time)
+        await ctx.send(f'功課截圖時間已設定為星期 {normalized_days} {normalized_time}（本機時間）。')
+
+
+    @bot.command(name='hoff', aliases=['homeworktempdisable'])
+    async def homework_temp_disable_cmd(ctx):
+        """Skip the configured homework screenshot for today only."""
+        if not _is_feature_enabled('homework'):
+            await ctx.send('功課截圖功能目前已由管理員關閉。')
+            return
+        settings = await get_homework_settings(bot)
+        settings['disabled_date'] = date.today().isoformat()
+        await save_homework_settings(bot, settings)
+        logger.info("Homework screenshot disabled for today by %s", ctx.author)
+        await ctx.send('今天的功課截圖已暫停。')
+
+
+    @bot.command(name='hon', aliases=['homeworkresume'])
+    async def homework_resume_cmd(ctx):
+        """Re-enable the homework screenshot for today."""
+        if not _is_feature_enabled('homework'):
+            await ctx.send('功課截圖功能目前已由管理員關閉。')
+            return
+        settings = await get_homework_settings(bot)
+        settings['disabled_date'] = None
+        await save_homework_settings(bot, settings)
+        logger.info("Homework screenshot resumed for today by %s", ctx.author)
+        await ctx.send('功課截圖已恢復。')
+
+
+    @bot.command(name='htoday')
+    async def set_homework_today_cmd(ctx, time_text: str):
+        """Temporarily override the homework screenshot time for today."""
+        if not _is_feature_enabled('homework'):
+            await ctx.send('功課截圖功能目前已由管理員關閉。')
+            return
+        parsed = parse_homework_schedule('1', time_text)
+        if not parsed:
+            await ctx.send('格式錯誤，請使用 /htoday 17:30:00。')
+            return
+        _, normalized_time = parsed
+        settings = await get_homework_settings(bot)
+        settings['today_date'] = date.today().isoformat()
+        settings['today_time'] = normalized_time
+        settings['disabled_date'] = None
+        settings['last_run_date'] = None
+        await save_homework_settings(bot, settings)
+        logger.info("Homework time override set by %s: date=%s time=%s", ctx.author, settings['today_date'], normalized_time)
+        await ctx.send(f'今天的功課截圖時間已暫時改為 {normalized_time}（本機時間）。')
+
+
+    @bot.command(name='htx')
+    async def cancel_homework_today_cmd(ctx):
+        """Cancel today's temporary override and restore the weekly schedule."""
+        if not _is_feature_enabled('homework'):
+            await ctx.send('功課截圖功能目前已由管理員關閉。')
+            return
+        settings = await get_homework_settings(bot)
+        settings['today_date'] = None
+        settings['today_time'] = None
+        settings['disabled_date'] = None
+        settings['last_run_date'] = None
+        await save_homework_settings(bot, settings)
+        logger.info("Homework time override cancelled by %s; weekly time=%s", ctx.author, settings.get('time'))
+        await ctx.send(f'今天的臨時功課時間已取消，恢復原排程 {settings.get("time", "未設定")}。')
+
+
+    @bot.command(name='hshow')
+    async def show_homework_schedule_cmd(ctx):
+        """Show the current homework screenshot schedule and today's state."""
+        if not _is_feature_enabled('homework'):
+            await ctx.send('功課截圖功能目前已由管理員關閉。')
+            return
+        settings = await get_homework_settings(bot)
+        logger.info("Homework schedule viewed by %s", ctx.author)
+        await ctx.send(f"目前功課截圖排程:\n{homework_schedule_status(settings)}")
+
+
+    @bot.command(name='hnow')
+    async def homework_now_cmd(ctx):
+        """Capture and send a one-time screenshot to this channel."""
+        if not _is_feature_enabled('homework'):
+            await ctx.send('功課截圖功能目前已由管理員關閉。')
+            return
+        try:
+            await send_homework_screen_to_channel(ctx.channel)
+        except Exception:
+            logger.exception("Immediate homework screenshot failed for %s", ctx.author)
+            await ctx.send('目前無法截取螢幕畫面。')
+
+
+    @bot.tree.command(name='hsched', description='設定每週功課截圖時間')
+    @app_commands.describe(
+        days='星期一到星期日使用 1 到 7，例如 12345 代表週一至週五',
+        time_text='時間格式：時:分:秒，例如 17:30:00',
+    )
+    async def set_homework_time_app_command(
+        interaction: discord.Interaction,
+        days: str,
+        time_text: str,
+    ):
+        if not _is_feature_enabled('homework'):
+            await interaction.response.send_message('功課截圖功能目前已由管理員關閉。', ephemeral=True)
+            return
+        parsed = parse_homework_schedule(days, time_text)
+        if not parsed:
+            logger.warning("Rejected homework schedule from application command: days=%s time=%s", days, time_text)
+            await interaction.response.send_message(
+                '格式錯誤，請使用 /hsched 12345 17:30:00。',
+                ephemeral=True,
             )
+            return
+        await interaction.response.defer()
+        normalized_days, normalized_time = parsed
+        settings = await get_homework_settings(bot)
+        settings.update({
+            'days': normalized_days,
+            'time': normalized_time,
+            'today_date': None,
+            'today_time': None,
+            'disabled_date': None,
+            'last_run_date': None,
+        })
+        await save_homework_settings(bot, settings)
+        logger.info("Homework weekly schedule set by %s: days=%s time=%s", interaction.user, normalized_days, normalized_time)
+        await interaction.followup.send(
+            f'功課截圖時間已設定為星期 {normalized_days} {normalized_time}（本機時間）。'
+        )
 
 
-        @bot.tree.command(name='htoday', description='暫時更改今天的功課截圖時間')
-        @app_commands.describe(time_text='今天的新時間，格式：時:分:秒')
-        async def set_homework_today_app_command(interaction: discord.Interaction, time_text: str):
-            parsed = parse_homework_schedule('1', time_text)
-            if not parsed:
-                logger.warning("Rejected homework today override from application command: time=%s", time_text)
-                await interaction.response.send_message(
-                    '格式錯誤，請使用 /htoday 17:30:00。',
-                    ephemeral=True,
-                )
-                return
-            await interaction.response.defer()
-            _, normalized_time = parsed
-            settings = await get_homework_settings(bot)
-            settings['today_date'] = date.today().isoformat()
-            settings['today_time'] = normalized_time
-            settings['disabled_date'] = None
-            settings['last_run_date'] = None
-            await save_homework_settings(bot, settings)
-            logger.info("Homework time override set by %s: date=%s time=%s", interaction.user, settings['today_date'], normalized_time)
-            await interaction.followup.send(
-                f'今天的功課截圖時間已暫時改為 {normalized_time}（本機時間）。'
+    @bot.tree.command(name='htoday', description='暫時更改今天的功課截圖時間')
+    @app_commands.describe(time_text='今天的新時間，格式：時:分:秒')
+    async def set_homework_today_app_command(interaction: discord.Interaction, time_text: str):
+        if not _is_feature_enabled('homework'):
+            await interaction.response.send_message('功課截圖功能目前已由管理員關閉。', ephemeral=True)
+            return
+        parsed = parse_homework_schedule('1', time_text)
+        if not parsed:
+            logger.warning("Rejected homework today override from application command: time=%s", time_text)
+            await interaction.response.send_message(
+                '格式錯誤，請使用 /htoday 17:30:00。',
+                ephemeral=True,
             )
+            return
+        await interaction.response.defer()
+        _, normalized_time = parsed
+        settings = await get_homework_settings(bot)
+        settings['today_date'] = date.today().isoformat()
+        settings['today_time'] = normalized_time
+        settings['disabled_date'] = None
+        settings['last_run_date'] = None
+        await save_homework_settings(bot, settings)
+        logger.info("Homework time override set by %s: date=%s time=%s", interaction.user, settings['today_date'], normalized_time)
+        await interaction.followup.send(
+            f'今天的功課截圖時間已暫時改為 {normalized_time}（本機時間）。'
+        )
 
 
-        @bot.tree.command(name='htx', description='取消今天的臨時時間並恢復原排程')
-        async def cancel_homework_today_app_command(interaction: discord.Interaction):
-            await interaction.response.defer()
-            settings = await get_homework_settings(bot)
-            settings['today_date'] = None
-            settings['today_time'] = None
-            settings['disabled_date'] = None
-            settings['last_run_date'] = None
-            await save_homework_settings(bot, settings)
-            logger.info("Homework time override cancelled by %s; weekly time=%s", interaction.user, settings.get('time'))
+    @bot.tree.command(name='htx', description='取消今天的臨時時間並恢復原排程')
+    async def cancel_homework_today_app_command(interaction: discord.Interaction):
+        if not _is_feature_enabled('homework'):
+            await interaction.response.send_message('功課截圖功能目前已由管理員關閉。', ephemeral=True)
+            return
+        await interaction.response.defer()
+        settings = await get_homework_settings(bot)
+        settings['today_date'] = None
+        settings['today_time'] = None
+        settings['disabled_date'] = None
+        settings['last_run_date'] = None
+        await save_homework_settings(bot, settings)
+        logger.info("Homework time override cancelled by %s; weekly time=%s", interaction.user, settings.get('time'))
+        await interaction.followup.send(
+            f'今天的臨時功課時間已取消，恢復原排程 {settings.get("time", "未設定")}。'
+        )
+
+
+    @bot.tree.command(name='hoff', description='停用今天的功課截圖')
+    async def homework_temp_disable_app_command(interaction: discord.Interaction):
+        if not _is_feature_enabled('homework'):
+            await interaction.response.send_message('功課截圖功能目前已由管理員關閉。', ephemeral=True)
+            return
+        await interaction.response.defer()
+        settings = await get_homework_settings(bot)
+        settings['disabled_date'] = date.today().isoformat()
+        await save_homework_settings(bot, settings)
+        logger.info("Homework screenshot disabled for today by %s", interaction.user)
+        await interaction.followup.send('今天的功課截圖已暫停。')
+
+
+    @bot.tree.command(name='hon', description='恢復今天的功課截圖')
+    async def homework_resume_app_command(interaction: discord.Interaction):
+        if not _is_feature_enabled('homework'):
+            await interaction.response.send_message('功課截圖功能目前已由管理員關閉。', ephemeral=True)
+            return
+        await interaction.response.defer()
+        settings = await get_homework_settings(bot)
+        settings['disabled_date'] = None
+        await save_homework_settings(bot, settings)
+        logger.info("Homework screenshot resumed for today by %s", interaction.user)
+        await interaction.followup.send('功課截圖已恢復。')
+
+
+    @bot.tree.command(name='hshow', description='查看目前的功課截圖排程')
+    async def show_homework_schedule_app_command(interaction: discord.Interaction):
+        if not _is_feature_enabled('homework'):
+            await interaction.response.send_message('功課截圖功能目前已由管理員關閉。', ephemeral=True)
+            return
+        await interaction.response.defer()
+        settings = await get_homework_settings(bot)
+        logger.info("Homework schedule viewed by %s", interaction.user)
+        await interaction.followup.send(f"目前功課截圖排程:\n{homework_schedule_status(settings)}")
+
+
+    @bot.tree.command(name='hnow', description='立即截圖並傳送到目前頻道')
+    async def homework_now_app_command(interaction: discord.Interaction):
+        if not _is_feature_enabled('homework'):
+            await interaction.response.send_message('功課截圖功能目前已由管理員關閉。', ephemeral=True)
+            return
+        await interaction.response.defer()
+        try:
+            image_bytes = await capture_homework_screen()
             await interaction.followup.send(
-                f'今天的臨時功課時間已取消，恢復原排程 {settings.get("time", "未設定")}。'
+                file=discord.File(fp=io.BytesIO(image_bytes), filename='homework_now.png')
             )
+        except Exception:
+            logger.exception("Immediate homework screenshot failed for %s", interaction.user)
+            await interaction.followup.send('目前無法截取螢幕畫面。')
 
 
-        @bot.tree.command(name='hoff', description='停用今天的功課截圖')
-        async def homework_temp_disable_app_command(interaction: discord.Interaction):
-            await interaction.response.defer()
-            settings = await get_homework_settings(bot)
-            settings['disabled_date'] = date.today().isoformat()
-            await save_homework_settings(bot, settings)
-            logger.info("Homework screenshot disabled for today by %s", interaction.user)
-            await interaction.followup.send('今天的功課截圖已暫停。')
+    @bot.tree.command(name='ai', description='Ask the AI a question in this channel')
+    @app_commands.describe(prompt='Your question for the AI')
+    async def ai_app_command(interaction: discord.Interaction, prompt: str):
+        if not _is_feature_enabled('ai'):
+            await interaction.response.send_message('Gemini AI 功能目前已由管理員關閉。', ephemeral=True)
+            return
+        if not has_ai_access(interaction):
+            await interaction.response.send_message(
+                'You need the authorized server role to use /ai.',
+                ephemeral=True,
+            )
+            logger.warning(
+                "Rejected AI request from user=%s guild=%s",
+                interaction.user.id,
+                interaction.guild_id,
+            )
+            return
 
+        prompt = prompt.strip()
+        if not prompt:
+            await interaction.response.send_message(
+                'Please add a message after /ai before submitting your question.',
+                ephemeral=True,
+            )
+            return
+        if len(prompt) > AI_MAX_PROMPT_LENGTH:
+            await interaction.response.send_message(
+                f'Please keep your question to {AI_MAX_PROMPT_LENGTH} characters or fewer.',
+                ephemeral=True,
+            )
+            return
 
-        @bot.tree.command(name='hon', description='恢復今天的功課截圖')
-        async def homework_resume_app_command(interaction: discord.Interaction):
-            await interaction.response.defer()
-            settings = await get_homework_settings(bot)
-            settings['disabled_date'] = None
-            await save_homework_settings(bot, settings)
-            logger.info("Homework screenshot resumed for today by %s", interaction.user)
-            await interaction.followup.send('功課截圖已恢復。')
+        existing_request = active_ai_requests.get(interaction.user.id)
+        if existing_request is not None and not existing_request.done():
+            await interaction.response.send_message(
+                'You already have an AI request running. Use /stop to cancel it first.',
+                ephemeral=True,
+            )
+            return
 
-
-        @bot.tree.command(name='hshow', description='查看目前的功課截圖排程')
-        async def show_homework_schedule_app_command(interaction: discord.Interaction):
-            await interaction.response.defer()
-            settings = await get_homework_settings(bot)
-            logger.info("Homework schedule viewed by %s", interaction.user)
-            await interaction.followup.send(f"目前功課截圖排程:\n{homework_schedule_status(settings)}")
-
-
-        @bot.tree.command(name='hnow', description='立即截圖並傳送到目前頻道')
-        async def homework_now_app_command(interaction: discord.Interaction):
-            await interaction.response.defer()
-            try:
-                image_bytes = await capture_homework_screen()
-                await interaction.followup.send(
-                    file=discord.File(fp=io.BytesIO(image_bytes), filename='homework_now.png')
-                )
-            except Exception:
-                logger.exception("Immediate homework screenshot failed for %s", interaction.user)
-                await interaction.followup.send('目前無法截取螢幕畫面。')
-
-
-    if ENABLE_AI:
-        @bot.tree.command(name='ai', description='Ask the AI a question in this channel')
-        @app_commands.describe(prompt='Your question for the AI')
-        async def ai_app_command(interaction: discord.Interaction, prompt: str):
-            if not has_ai_access(interaction):
-                await interaction.response.send_message(
-                    'You need the authorized server role to use /ai.',
-                    ephemeral=True,
-                )
-                logger.warning(
-                    "Rejected AI request from user=%s guild=%s",
-                    interaction.user.id,
-                    interaction.guild_id,
-                )
-                return
-
-            prompt = prompt.strip()
-            if not prompt:
-                await interaction.response.send_message(
-                    'Please add a message after /ai before submitting your question.',
-                    ephemeral=True,
-                )
-                return
-            if len(prompt) > AI_MAX_PROMPT_LENGTH:
-                await interaction.response.send_message(
-                    f'Please keep your question to {AI_MAX_PROMPT_LENGTH} characters or fewer.',
-                    ephemeral=True,
-                )
-                return
-
-            existing_request = active_ai_requests.get(interaction.user.id)
-            if existing_request is not None and not existing_request.done():
-                await interaction.response.send_message(
-                    'You already have an AI request running. Use /stop to cancel it first.',
-                    ephemeral=True,
-                )
-                return
-
-            await interaction.response.defer(thinking=True)
-            request_task: asyncio.Task | None = None
-            try:
-                api_keys, context_lines = await asyncio.gather(
-                    read_ai_api_keys(bot),
-                    read_recent_ai_context(interaction),
-                )
-                requester = (
-                    f"{interaction.user.display_name} "
-                    f"(Discord user ID: {interaction.user.id})"
-                )
-                request = build_ai_request(prompt, context_lines, requester)
-                logger.info(
-                    "AI request started: user=%s guild=%s channel=%s question=%s",
-                    interaction.user.id,
-                    interaction.guild_id,
-                    interaction.channel_id,
-                    prompt,
-                )
-                request_task = asyncio.create_task(
-                    request_ai_response(
-                        api_keys,
-                        request,
-                        session=getattr(bot, '_http_session', None),
-                        cooldowns=getattr(bot, '_ai_key_cooldowns', None),
-                    )
-                )
-                active_ai_requests[interaction.user.id] = request_task
-                answer = await request_task
-                response_text = (
-                    f"**{interaction.user.display_name}說：**\n{prompt}\n\n"
-                    f"**FudanBot 回覆：**\n{answer}"
-                )
-                chunks = split_ai_response(response_text)
-                logger.info(
-                    "AI response generated: user=%s guild=%s channel=%s\nQuestion: %s\nAnswer: %s",
-                    interaction.user.id,
-                    interaction.guild_id,
-                    interaction.channel_id,
-                    prompt,
-                    answer,
-                )
-                await interaction.edit_original_response(
-                    content=chunks[0],
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                for chunk in chunks[1:]:
-                    await interaction.followup.send(
-                        content=chunk,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
-            except asyncio.CancelledError:
-                logger.info(
-                    "AI request cancelled: user=%s guild=%s channel=%s",
-                    interaction.user.id,
-                    interaction.guild_id,
-                    interaction.channel_id,
-                )
-                await interaction.edit_original_response(
-                    content='Your AI request was stopped.',
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            except Exception as error:
-                logger.exception(
-                    "AI request failed: user=%s guild=%s channel=%s",
-                    interaction.user.id,
-                    interaction.guild_id,
-                    interaction.channel_id,
-                )
-                await interaction.edit_original_response(
-                    content=f'The AI request failed: {error}',
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            finally:
-                if (
-                    request_task is not None
-                    and active_ai_requests.get(interaction.user.id) is request_task
-                ):
-                    active_ai_requests.pop(interaction.user.id, None)
-
-
-        @bot.tree.command(name='stop', description='Stop your running AI request')
-        async def stop_ai_app_command(interaction: discord.Interaction):
-            if not has_ai_access(interaction):
-                await interaction.response.send_message(
-                    'You need the authorized server role to use /stop.',
-                    ephemeral=True,
-                )
-                return
-
-            request_task = active_ai_requests.get(interaction.user.id)
-            if request_task is None or request_task.done():
-                await interaction.response.send_message(
-                    'You do not have an AI request running.',
-                    ephemeral=True,
-                )
-                return
-
-            request_task.cancel()
+        await interaction.response.defer(thinking=True)
+        request_task: asyncio.Task | None = None
+        try:
+            api_keys, context_lines = await asyncio.gather(
+                read_ai_api_keys(bot),
+                read_recent_ai_context(interaction),
+            )
+            requester = (
+                f"{interaction.user.display_name} "
+                f"(Discord user ID: {interaction.user.id})"
+            )
+            request = build_ai_request(prompt, context_lines, requester)
             logger.info(
-                "AI stop requested by user=%s guild=%s channel=%s",
+                "AI request started: user=%s guild=%s channel=%s question=%s",
+                interaction.user.id,
+                interaction.guild_id,
+                interaction.channel_id,
+                prompt,
+            )
+            request_task = asyncio.create_task(
+                request_ai_response(
+                    api_keys,
+                    request,
+                    session=getattr(bot, '_http_session', None),
+                    cooldowns=getattr(bot, '_ai_key_cooldowns', None),
+                )
+            )
+            active_ai_requests[interaction.user.id] = request_task
+            answer = await request_task
+            response_text = (
+                f"**{interaction.user.display_name}說：**\n{prompt}\n\n"
+                f"**FudanBot 回覆：**\n{answer}"
+            )
+            chunks = split_ai_response(response_text)
+            logger.info(
+                "AI response generated: user=%s guild=%s channel=%s\nQuestion: %s\nAnswer: %s",
+                interaction.user.id,
+                interaction.guild_id,
+                interaction.channel_id,
+                prompt,
+                answer,
+            )
+            await interaction.edit_original_response(
+                content=chunks[0],
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            for chunk in chunks[1:]:
+                await interaction.followup.send(
+                    content=chunk,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+        except asyncio.CancelledError:
+            logger.info(
+                "AI request cancelled: user=%s guild=%s channel=%s",
                 interaction.user.id,
                 interaction.guild_id,
                 interaction.channel_id,
             )
+            await interaction.edit_original_response(
+                content='Your AI request was stopped.',
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except Exception as error:
+            logger.exception(
+                "AI request failed: user=%s guild=%s channel=%s",
+                interaction.user.id,
+                interaction.guild_id,
+                interaction.channel_id,
+            )
+            await interaction.edit_original_response(
+                content=f'The AI request failed: {error}',
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        finally:
+            if (
+                request_task is not None
+                and active_ai_requests.get(interaction.user.id) is request_task
+            ):
+                active_ai_requests.pop(interaction.user.id, None)
+
+
+    @bot.tree.command(name='stop', description='Stop your running AI request')
+    async def stop_ai_app_command(interaction: discord.Interaction):
+        if not _is_feature_enabled('ai'):
+            await interaction.response.send_message('Gemini AI 功能目前已由管理員關閉。', ephemeral=True)
+            return
+        if not has_ai_access(interaction):
             await interaction.response.send_message(
-                'Stop requested for your AI request.',
+                'You need the authorized server role to use /stop.',
                 ephemeral=True,
             )
+            return
+
+        request_task = active_ai_requests.get(interaction.user.id)
+        if request_task is None or request_task.done():
+            await interaction.response.send_message(
+                'You do not have an AI request running.',
+                ephemeral=True,
+            )
+            return
+
+        request_task.cancel()
+        logger.info(
+            "AI stop requested by user=%s guild=%s channel=%s",
+            interaction.user.id,
+            interaction.guild_id,
+            interaction.channel_id,
+        )
+        await interaction.response.send_message(
+            'Stop requested for your AI request.',
+            ephemeral=True,
+        )
 
 
     @bot.event
     async def on_message(message):
         bot_user_id = getattr(getattr(bot, 'user', None), 'id', None)
         if (
-            ENABLE_AI
+            _is_feature_enabled('ai')
             and AI_API_KEY_CHANNEL_ID > 0
             and message.channel.id == AI_API_KEY_CHANNEL_ID
             and (message.author.id in AI_AUTHORIZED_USER_IDS or (bot_user_id is not None and message.author.id == bot_user_id))
@@ -2921,7 +3140,7 @@ def main():
     async def on_message_edit(before, after):
         bot_user_id = getattr(getattr(bot, 'user', None), 'id', None)
         if (
-            ENABLE_AI
+            _is_feature_enabled('ai')
             and AI_API_KEY_CHANNEL_ID > 0
             and after.channel.id == AI_API_KEY_CHANNEL_ID
             and (after.author.id in AI_AUTHORIZED_USER_IDS or (bot_user_id is not None and after.author.id == bot_user_id))
@@ -2931,20 +3150,8 @@ def main():
             bot._ai_key_cooldowns.clear()
 
 
-    if ENABLE_DISCORD_LOGGING:
-        try:
-            mod = importlib.import_module('discord_log_handler')
-            try:
-                mod.setup(
-                    bot,
-                    channel_name=getattr(config, 'LOG_CHANNEL_NAME', 'bot-log'),
-                    channel_id=getattr(config, 'LOG_CHANNEL_ID', 0),
-                    owner_user_id=OWNER_USER_ID,
-                )
-            except Exception:
-                logger.exception("discord_log_handler.setup failed", exc_info=True)
-        except Exception:
-            pass
+    if _is_feature_enabled('logging'):
+        _attach_discord_log_handler()
 
     logger.info("Starting Discord client login")
     try:

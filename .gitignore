@@ -6,6 +6,7 @@ __pycache__/
 fudanbot_config.json
 fudanbot/fudanbot_config.json
 bot379_config.json
+VERSION.json
 fudanbot/bot.log*
 fudanbot/bot_supervisor.log
 fudanbot/bot_supervisor.pid

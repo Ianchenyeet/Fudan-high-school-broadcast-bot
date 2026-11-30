@@ -1,9 +1,10 @@
-"""Quick Launcher & Control Panel for installed FudanBot instances (Traditional Chinese default)."""
+"""FudanBot Control Panel & Quick Launcher (Traditional Chinese default + Auto-Update + Uninstall)."""
 from __future__ import annotations
 
 import os
 import subprocess
 import sys
+import threading
 import time
 import tkinter as tk
 from pathlib import Path
@@ -16,6 +17,12 @@ from config_schema import (
     load_config_file,
     normalize_config,
     save_config_json,
+)
+from runtime_manager import (
+    get_latest_github_commit,
+    perform_self_update,
+    read_version_info,
+    remove_shortcuts,
 )
 
 
@@ -32,18 +39,20 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 
 
 STRINGS = {
     "zh_TW": {
-        "title": "FudanBot 快速啟動與控制台",
+        "title": "FudanBot 控制台",
         "header": "FudanBot 控制台",
         "lang_btn": "🌐 English",
         "running": "● 執行中 (PID {pid})",
         "stopped": "○ 已停止",
-        "info": "已啟用功能：{features}  |  設定檔：{path}",
+        "info": "已啟用功能：{features}  |  版本：{ver}  |  設定檔：{path}",
         "start": "▶ 啟動機器人",
         "stop": "⏹ 停止機器人",
         "restart": "🔄 重新啟動",
         "import": "📂 匯入設定",
         "export": "💾 匯出備份",
         "settings": "⚙️ 編輯設定",
+        "update": "☁️ 檢查更新",
+        "uninstall": "🗑️ 解除安裝",
         "logs_lbl": "最近執行日誌 (bot.log)",
         "refresh_logs": "🔄 重新整理日誌",
         "no_logs": "目前尚無日誌紀錄。",
@@ -61,20 +70,35 @@ STRINGS = {
         "f_ai": "Gemini AI",
         "f_log": "Discord 日誌",
         "none": "無",
+        "upd_checking": "正在檢查 GitHub 更新...",
+        "upd_latest_t": "已是最新版本",
+        "upd_latest": "您目前使用的已經是最新版本 ({sha})。",
+        "upd_avail_t": "發現新版本",
+        "upd_avail": "GitHub 上有新版本可用！\n\n目前版本：{cur}\n最新版本：{new_sha} ({date})\n更新內容：{msg}\n\n要立即下載並自動更新嗎？（設定檔與資料將會完整保留）",
+        "upd_done_t": "更新完成",
+        "upd_done": "已成功更新至版本 {sha}！\n建議重新開啟控制台視窗以套用最新介面。",
+        "upd_err_t": "檢查更新失敗",
+        "uninst_t": "解除安裝 FudanBot",
+        "uninst_ask": "確定要解除安裝 FudanBot 嗎？\n這將會停止機器人、移除桌面/開始功能表捷徑，並刪除安裝資料夾：\n{path}",
+        "uninst_bak": "解除安裝前，要先儲存一份設定檔備份嗎？（強烈建議）",
+        "uninst_done_t": "已排程解除安裝",
+        "uninst_done": "FudanBot 已停止並移除捷徑，程式資料夾將在視窗關閉後自動清除。",
     },
     "en": {
-        "title": "FudanBot Quick Launcher",
+        "title": "FudanBot Control Panel",
         "header": "FudanBot Control Panel",
         "lang_btn": "🌐 繁體中文",
         "running": "● Running (PID {pid})",
         "stopped": "○ Stopped",
-        "info": "Features: {features}  |  Config: {path}",
+        "info": "Features: {features}  |  Version: {ver}  |  Config: {path}",
         "start": "▶ Start Bot",
         "stop": "⏹ Stop Bot",
         "restart": "🔄 Restart",
         "import": "📂 Import Config",
         "export": "💾 Export Backup",
         "settings": "⚙️ Edit Settings",
+        "update": "☁️ Check Updates",
+        "uninstall": "🗑️ Uninstall",
         "logs_lbl": "Recent Logs (bot.log)",
         "refresh_logs": "🔄 Refresh Logs",
         "no_logs": "No logs recorded yet.",
@@ -92,8 +116,29 @@ STRINGS = {
         "f_ai": "AI",
         "f_log": "Logging",
         "none": "None",
+        "upd_checking": "Checking GitHub for updates...",
+        "upd_latest_t": "Up to Date",
+        "upd_latest": "You are already running the latest version ({sha}).",
+        "upd_avail_t": "Update Available",
+        "upd_avail": "A new update is available on GitHub!\n\nCurrent: {cur}\nLatest: {new_sha} ({date})\nMessage: {msg}\n\nDownload and auto-update now? (Your config and data will be preserved.)",
+        "upd_done_t": "Update Complete",
+        "upd_done": "Successfully updated to {sha}!\nPlease reopen the Control Panel to load any UI updates.",
+        "upd_err_t": "Update Check Failed",
+        "uninst_t": "Uninstall FudanBot",
+        "uninst_ask": "Are you sure you want to uninstall FudanBot?\nThis will stop the bot, remove shortcuts, and delete:\n{path}",
+        "uninst_bak": "Save a backup of your config file before uninstalling? (Recommended)",
+        "uninst_done_t": "Uninstall Complete",
+        "uninst_done": "FudanBot has been stopped and shortcuts removed. The install folder will be cleaned up after this window closes.",
     },
 }
+
+
+def _resolve_asset(filename: str) -> Path | None:
+    for base in (ROOT / "assets", Path(__file__).resolve().parent / "assets"):
+        candidate = base / filename
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def _get_runtime_python(*, windowless: bool = True) -> str:
@@ -247,9 +292,11 @@ class LauncherApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.lang = "zh_TW"
-        self.root.geometry("760x540")
-        self.root.minsize(680, 460)
+        self.root.geometry("820x570")
+        self.root.minsize(720, 480)
         self.root.configure(bg="#F7F9FC")
+        self._header_logo_img = None
+        self._apply_window_icon()
 
         style = ttk.Style(self.root)
         try:
@@ -266,6 +313,23 @@ class LauncherApp:
         self._apply_language()
         self._refresh_status()
         self._refresh_logs()
+
+    def _apply_window_icon(self) -> None:
+        ico_path = _resolve_asset("fudanbot.ico")
+        if ico_path and os.name == "nt":
+            try:
+                self.root.iconbitmap(str(ico_path))
+            except Exception:
+                pass
+        png_path = _resolve_asset("fudanbot.png")
+        if png_path:
+            try:
+                full = tk.PhotoImage(file=str(png_path))
+                self.root.iconphoto(True, full)
+                self._icon_full_ref = full
+                self._header_logo_img = full.subsample(7, 7)
+            except Exception:
+                self._header_logo_img = None
 
     def _tr(self, key: str, **kwargs) -> str:
         text = STRINGS[self.lang].get(key, key)
@@ -290,6 +354,8 @@ class LauncherApp:
 
         title_row = tk.Frame(top, bg="#FFFFFF")
         title_row.pack(fill="x")
+        if self._header_logo_img is not None:
+            tk.Label(title_row, image=self._header_logo_img, bg="#FFFFFF").pack(side="left", padx=(0, 10))
         self.lbl_header = tk.Label(
             title_row,
             text="",
@@ -314,7 +380,7 @@ class LauncherApp:
             bg="#FFFFFF",
             fg="#64748B",
             font=(FONT_FAMILY, 9),
-        ).pack(anchor="w", pady=(4, 10))
+        ).pack(anchor="w", pady=(6, 10))
 
         ctrl_row = tk.Frame(top, bg="#FFFFFF")
         ctrl_row.pack(fill="x")
@@ -325,8 +391,12 @@ class LauncherApp:
         self.btn_restart = ttk.Button(ctrl_row, text="", command=self._on_restart)
         self.btn_restart.pack(side="left", padx=(6, 0))
 
+        self.btn_uninstall = ttk.Button(ctrl_row, text="", command=self._on_uninstall)
+        self.btn_uninstall.pack(side="right")
+        self.btn_update = ttk.Button(ctrl_row, text="", command=self._on_check_updates)
+        self.btn_update.pack(side="right", padx=(0, 6))
         self.btn_settings = ttk.Button(ctrl_row, text="", command=self._on_edit_settings)
-        self.btn_settings.pack(side="right")
+        self.btn_settings.pack(side="right", padx=(0, 6))
         self.btn_export = ttk.Button(ctrl_row, text="", command=self._on_export)
         self.btn_export.pack(side="right", padx=(0, 6))
         self.btn_import = ttk.Button(ctrl_row, text="", command=self._on_import)
@@ -360,11 +430,14 @@ class LauncherApp:
         self.btn_import.configure(text=self._tr("import"))
         self.btn_export.configure(text=self._tr("export"))
         self.btn_settings.configure(text=self._tr("settings"))
+        self.btn_update.configure(text=self._tr("update"))
+        self.btn_uninstall.configure(text=self._tr("uninstall"))
         self.lbl_logs.configure(text=self._tr("logs_lbl"))
         self.btn_refresh_logs.configure(text=self._tr("refresh_logs"))
         self._update_status_labels(_read_supervisor_pid())
 
     def _update_status_labels(self, pid: int | None) -> None:
+        self.cfg = self._load_current_config()
         if pid is not None:
             self.var_status.set(self._tr("running", pid=pid))
             self.lbl_status.configure(foreground="#16A34A")
@@ -387,8 +460,10 @@ class LauncherApp:
             features.append(self._tr("f_ai"))
         if self.cfg.get("ENABLE_DISCORD_LOGGING"):
             features.append(self._tr("f_log"))
+        ver_info = read_version_info(ROOT)
+        ver = ver_info.get("short_sha") or "unknown"
         self.var_info.set(
-            self._tr("info", features=", ".join(features) or self._tr("none"), path=CONFIG_PATH)
+            self._tr("info", features=", ".join(features) or self._tr("none"), ver=ver, path=CONFIG_PATH)
         )
 
     def _refresh_status(self) -> None:
@@ -409,6 +484,12 @@ class LauncherApp:
         self.txt_logs.configure(state="normal")
         self.txt_logs.delete("1.0", "end")
         self.txt_logs.insert("1.0", "\n".join(lines) if lines else self._tr("no_logs"))
+        self.txt_logs.see("end")
+        self.txt_logs.configure(state="disabled")
+
+    def _append_log_line(self, line: str) -> None:
+        self.txt_logs.configure(state="normal")
+        self.txt_logs.insert("end", "\n" + line)
         self.txt_logs.see("end")
         self.txt_logs.configure(state="disabled")
 
@@ -470,6 +551,98 @@ class LauncherApp:
             messagebox.showinfo(self._tr("exported_t"), self._tr("exported", path=path))
         except Exception as exc:
             messagebox.showerror("Error", str(exc))
+
+    def _on_check_updates(self) -> None:
+        self.btn_update.configure(state="disabled")
+        self._append_log_line(self._tr("upd_checking"))
+
+        def worker():
+            try:
+                latest = get_latest_github_commit()
+                self.root.after(0, lambda: self._on_update_checked(latest, None))
+            except Exception as exc:
+                self.root.after(0, lambda e=exc: self._on_update_checked(None, e))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_checked(self, latest: dict | None, error: Exception | None) -> None:
+        self.btn_update.configure(state="normal")
+        if error is not None or not latest:
+            messagebox.showerror(self._tr("upd_err_t"), str(error or "Unknown error"))
+            return
+
+        current = read_version_info(ROOT)
+        cur_sha = current.get("sha", "")
+        new_sha = latest.get("sha", "")
+        if cur_sha and new_sha and cur_sha == new_sha:
+            messagebox.showinfo(self._tr("upd_latest_t"), self._tr("upd_latest", sha=latest.get("short_sha", "")))
+            return
+
+        confirm = messagebox.askyesno(
+            self._tr("upd_avail_t"),
+            self._tr(
+                "upd_avail",
+                cur=current.get("short_sha") or "unknown",
+                new_sha=latest.get("short_sha") or "latest",
+                date=(latest.get("date") or "")[:10],
+                msg=latest.get("message") or "",
+            ),
+        )
+        if not confirm:
+            return
+
+        was_running = _read_supervisor_pid() is not None
+        if was_running:
+            stop_supervisor()
+            time.sleep(0.5)
+
+        self.btn_update.configure(state="disabled")
+
+        def log_cb(msg: str) -> None:
+            self.root.after(0, lambda m=msg: self._append_log_line(m))
+
+        def update_worker():
+            try:
+                info = perform_self_update(ROOT, log_cb)
+                self.root.after(0, lambda: self._on_update_applied(info, was_running, None))
+            except Exception as exc:
+                self.root.after(0, lambda e=exc: self._on_update_applied(None, was_running, e))
+
+        threading.Thread(target=update_worker, daemon=True).start()
+
+    def _on_update_applied(self, info: dict | None, was_running: bool, error: Exception | None) -> None:
+        self.btn_update.configure(state="normal")
+        if error is not None:
+            messagebox.showerror(self._tr("upd_err_t"), str(error))
+            return
+        if was_running:
+            start_supervisor()
+        self._update_status_labels(_read_supervisor_pid())
+        messagebox.showinfo(
+            self._tr("upd_done_t"),
+            self._tr("upd_done", sha=(info or {}).get("short_sha", "")),
+        )
+
+    def _on_uninstall(self) -> None:
+        if not messagebox.askyesno(self._tr("uninst_t"), self._tr("uninst_ask", path=ROOT)):
+            return
+        if messagebox.askyesno(self._tr("uninst_t"), self._tr("uninst_bak")):
+            self._on_export()
+
+        stop_supervisor()
+        remove_shortcuts()
+        if os.name == "nt":
+            escaped = str(ROOT).replace("'", "''")
+            ps_cmd = (
+                f"Start-Sleep -Seconds 2; "
+                f"Remove-Item -LiteralPath '{escaped}' -Recurse -Force -ErrorAction SilentlyContinue"
+            )
+            subprocess.Popen(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+                creationflags=_NO_WINDOW,
+            )
+        messagebox.showinfo(self._tr("uninst_done_t"), self._tr("uninst_done"))
+        self.root.destroy()
 
 
 def main() -> None:
