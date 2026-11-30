@@ -1,4 +1,5 @@
 import asyncio
+import base64
 from collections import OrderedDict
 from datetime import date, datetime, timedelta
 import hashlib
@@ -69,6 +70,7 @@ HOMEWORK_SETTINGS_CHANNEL_ID = int(getattr(config, 'HOMEWORK_SETTINGS_CHANNEL_ID
 USER_REFERENCES_MARKER = 'fudanbot-data:user-references'
 HOMEWORK_SETTINGS_MARKER = 'fudanbot-data:homework-settings'
 SUPERVISOR_STOP_FILE = Path(__file__).with_name('bot_supervisor.stop')
+SUPERVISOR_RESTART_FILE = Path(__file__).with_name('bot_supervisor.restart')
 SUPERVISOR_HEARTBEAT_FILE = Path(__file__).with_name('bot_supervisor.heartbeat')
 DISCORD_MAX_MESSAGE_LENGTH = 1950
 SEEN_CONFIRMED_MAX_SIZE = 5000
@@ -106,6 +108,15 @@ AI_MAX_CONTEXT_MESSAGE_LENGTH = 1000
 AI_MAX_CONTEXT_LENGTH = 6000
 AI_MAX_RESPONSE_LENGTH = 1800
 AI_REQUEST_TIMEOUT_SECONDS = 180
+AI_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+AI_SUPPORTED_IMAGE_MIMES = {'image/png', 'image/jpeg', 'image/webp', 'image/gif'}
+AI_IMAGE_EXT_TO_MIME = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+}
 
 # Pre-compiled regexes for hot paths
 _RE_DIGITS = re.compile(r"\d+")
@@ -326,6 +337,8 @@ async def request_ai_response(
     *,
     session: aiohttp.ClientSession | None = None,
     cooldowns: dict[str, float] | None = None,
+    image_bytes: bytes | None = None,
+    image_mime_type: str | None = None,
 ) -> str:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{AI_MODEL}:generateContent"
     cooldown_map = cooldowns if cooldowns is not None else {}
@@ -335,6 +348,15 @@ async def request_ai_response(
         # All keys are currently cooling down; try them starting with the earliest expiry.
         ordered_keys = sorted(api_keys, key=lambda k: cooldown_map.get(k, 0.0))
 
+    request_parts: list[dict] = [{'text': prompt}]
+    if image_bytes and image_mime_type:
+        request_parts.append({
+            'inline_data': {
+                'mime_type': image_mime_type,
+                'data': base64.b64encode(image_bytes).decode('ascii'),
+            }
+        })
+
     async def _execute_with_session(http_session: aiohttp.ClientSession) -> str:
         last_network_error: Exception | None = None
         total = len(ordered_keys)
@@ -343,7 +365,7 @@ async def request_ai_response(
                 async with http_session.post(
                     url,
                     headers={'x-goog-api-key': api_key},
-                    json={'contents': [{'parts': [{'text': prompt}]}]},
+                    json={'contents': [{'parts': request_parts}]},
                 ) as response:
                     try:
                         payload = await response.json(content_type=None)
@@ -2300,6 +2322,8 @@ async def monitor_loop(bot: commands.Bot):
                         playwright, browser, context, page = await _start_browser_session()
 
                 refresh_count += 1
+                setattr(bot, '_broadcast_refresh_count', refresh_count)
+                setattr(bot, '_last_broadcast_check', datetime.now())
                 logger.info("Refresh #%d starting", refresh_count)
                 to_send = []
 
@@ -2443,6 +2467,10 @@ def main():
 
     bot = ApplicationBot(command_prefix=config.BOT_PREFIX, intents=intents)
     active_ai_requests: dict[int, asyncio.Task] = {}
+    bot._started_at = time.monotonic()
+    bot._started_wall = datetime.now()
+    bot._last_broadcast_check = None
+    bot._broadcast_refresh_count = 0
     bot._features = {
         'broadcast': ENABLE_BROADCAST,
         'homework': ENABLE_HOMEWORK,
@@ -2470,6 +2498,64 @@ def main():
             f"• {label}: {'🟢 開啟 (ON)' if bot._features.get(key) else '🔴 關閉 (OFF)'}"
             for key, label in labels.items()
         )
+
+    def _format_uptime(seconds: float) -> str:
+        total = max(0, int(seconds))
+        days, rem = divmod(total, 86400)
+        hours, rem = divmod(rem, 3600)
+        mins, secs = divmod(rem, 60)
+        parts: list[str] = []
+        if days:
+            parts.append(f"{days}d")
+        if hours or parts:
+            parts.append(f"{hours}h")
+        if mins or parts:
+            parts.append(f"{mins}m")
+        parts.append(f"{secs}s")
+        return ' '.join(parts)
+
+    def _format_status_report() -> str:
+        root_dir = Path(__file__).resolve().parent.parent
+        version_str = 'unknown'
+        try:
+            if str(root_dir) not in sys.path:
+                sys.path.insert(0, str(root_dir))
+            from runtime_manager import read_version_info
+
+            ver = read_version_info(root_dir)
+            if ver.get('short_sha'):
+                version_str = ver['short_sha']
+                if ver.get('date'):
+                    version_str += f" ({ver['date'][:10]})"
+        except Exception:
+            pass
+
+        uptime = _format_uptime(time.monotonic() - getattr(bot, '_started_at', time.monotonic()))
+        latency_ms = int(round((getattr(bot, 'latency', 0.0) or 0.0) * 1000))
+        last_bc = getattr(bot, '_last_broadcast_check', None)
+        last_bc_str = last_bc.strftime('%Y-%m-%d %H:%M:%S') if last_bc else '尚未掃描'
+        bc_count = getattr(bot, '_broadcast_refresh_count', 0)
+        mon_task = getattr(bot, '_monitor_task', None)
+        hw_task = getattr(bot, '_homework_task', None)
+        mon_running = mon_task is not None and not mon_task.done()
+        hw_running = hw_task is not None and not hw_task.done()
+
+        return (
+            f"**📊 FudanBot 系統狀態**\n"
+            f"• **版本：** `{version_str}`\n"
+            f"• **運行時間：** `{uptime}`（啟動於 `{bot._started_wall.strftime('%Y-%m-%d %H:%M:%S')}`）\n"
+            f"• **Discord 延遲：** `{latency_ms} ms` | **已加入伺服器：** `{len(bot.guilds)}`\n"
+            f"• **廣播掃描器：** {'🟢 執行中' if mon_running else '🔴 未執行'}（累計 `{bc_count}` 次，上次：`{last_bc_str}`）\n"
+            f"• **功課排程器：** {'🟢 執行中' if hw_running else '🔴 未執行'}\n\n"
+            f"**⚙️ 功能狀態**\n{_feature_status_text()}"
+        )
+
+    def _resolve_ai_image_mime(attachment: discord.Attachment) -> str | None:
+        raw_ct = (attachment.content_type or '').split(';', 1)[0].strip().lower()
+        if raw_ct in AI_SUPPORTED_IMAGE_MIMES:
+            return raw_ct
+        ext = Path(attachment.filename or '').suffix.lower()
+        return AI_IMAGE_EXT_TO_MIME.get(ext)
 
     def _persist_feature_flags() -> None:
         try:
@@ -2591,6 +2677,111 @@ def main():
             await ctx.send('機器人即將停止。')
         finally:
             await bot.close()
+
+
+    @bot.command(name='status')
+    async def status_cmd(ctx):
+        """Show bot uptime, version, tasks, and feature status (admin only)."""
+        if not _is_config_admin(ctx.author):
+            await ctx.send('僅設定中的管理員可使用此指令。')
+            return
+        await ctx.send(_format_status_report())
+
+
+    @bot.tree.command(name='status', description='查看 FudanBot 運行狀態、版本與功能開關（僅限管理員）')
+    async def status_app_command(interaction: discord.Interaction):
+        if not _is_config_admin(interaction.user):
+            await interaction.response.send_message('僅設定中的管理員可使用此指令。', ephemeral=True)
+            return
+        await interaction.response.send_message(_format_status_report(), ephemeral=True)
+
+
+    @bot.command(name='update')
+    async def update_cmd(ctx, mode: str = ''):
+        """Check GitHub for updates and auto-update + restart (admin only)."""
+        if not _is_config_admin(ctx.author):
+            await ctx.send('僅設定中的管理員可使用此指令。')
+            return
+        force = mode.strip().lower() == 'force'
+        root_dir = Path(__file__).resolve().parent.parent
+        if str(root_dir) not in sys.path:
+            sys.path.insert(0, str(root_dir))
+        try:
+            from runtime_manager import get_latest_github_commit, perform_self_update, read_version_info
+            current = read_version_info(root_dir)
+            latest = await asyncio.to_thread(get_latest_github_commit)
+        except Exception as exc:
+            await ctx.send(f'檢查更新失敗：{exc}')
+            return
+
+        cur_sha = current.get('sha', '')
+        new_sha = latest.get('sha', '')
+        if not force and cur_sha and new_sha and cur_sha == new_sha:
+            await ctx.send(f"目前已經是最新版本 (`{latest.get('short_sha', '')}`)。若要強制重裝最新檔案請輸入 `/update force`。")
+            return
+
+        await ctx.send(
+            f"正在更新至最新版本 `{latest.get('short_sha', 'latest')}`：{latest.get('message', '')}\n"
+            "更新完成後將會自動重新啟動..."
+        )
+        try:
+            logs: list[str] = []
+            info = await asyncio.to_thread(perform_self_update, root_dir, logs.append)
+            SUPERVISOR_RESTART_FILE.write_text('restart requested by Discord /update\n', encoding='utf-8')
+            logger.warning("Remote update applied to %s by %s; restarting.", info.get('short_sha'), ctx.author)
+            await ctx.send(f"更新完成 (`{info.get('short_sha', '')}`)，機器人正在重新啟動！")
+        except Exception as exc:
+            logger.exception("Remote update failed")
+            await ctx.send(f'自動更新失敗：{exc}')
+            return
+        await bot.close()
+
+
+    @bot.tree.command(name='update', description='從 GitHub 檢查並自動更新 FudanBot（僅限管理員）')
+    @app_commands.describe(force='即使版本相同也強制重新下載最新程式檔案')
+    async def update_app_command(interaction: discord.Interaction, force: bool = False):
+        if not _is_config_admin(interaction.user):
+            await interaction.response.send_message('僅設定中的管理員可使用此指令。', ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        root_dir = Path(__file__).resolve().parent.parent
+        if str(root_dir) not in sys.path:
+            sys.path.insert(0, str(root_dir))
+        try:
+            from runtime_manager import get_latest_github_commit, perform_self_update, read_version_info
+            current = read_version_info(root_dir)
+            latest = await asyncio.to_thread(get_latest_github_commit)
+        except Exception as exc:
+            await interaction.followup.send(f'檢查更新失敗：{exc}', ephemeral=True)
+            return
+
+        cur_sha = current.get('sha', '')
+        new_sha = latest.get('sha', '')
+        if not force and cur_sha and new_sha and cur_sha == new_sha:
+            await interaction.followup.send(
+                f"目前已經是最新版本 (`{latest.get('short_sha', '')}`)。如需強制覆寫請將 `force` 設為 True。",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.followup.send(
+            f"發現更新 `{latest.get('short_sha', 'latest')}`（{latest.get('message', '')}），正在下載並套用更新...",
+            ephemeral=True,
+        )
+        try:
+            logs: list[str] = []
+            info = await asyncio.to_thread(perform_self_update, root_dir, logs.append)
+            SUPERVISOR_RESTART_FILE.write_text('restart requested by Discord /update\n', encoding='utf-8')
+            logger.warning("Remote update applied to %s by %s; restarting.", info.get('short_sha'), interaction.user)
+            await interaction.followup.send(
+                f"✓ 更新完成 (`{info.get('short_sha', '')}`)，機器人正在重新啟動！",
+                ephemeral=True,
+            )
+        except Exception as exc:
+            logger.exception("Remote update failed")
+            await interaction.followup.send(f'自動更新失敗：{exc}', ephemeral=True)
+            return
+        await bot.close()
 
 
     @bot.command(name='feature')
@@ -2966,8 +3157,15 @@ def main():
 
 
     @bot.tree.command(name='ai', description='Ask the AI a question in this channel')
-    @app_commands.describe(prompt='Your question for the AI')
-    async def ai_app_command(interaction: discord.Interaction, prompt: str):
+    @app_commands.describe(
+        prompt='Your question for the AI',
+        image='選填：上傳題目或圖片讓 AI 協助解答（支援 PNG/JPG/WEBP/GIF，最大 10MB）',
+    )
+    async def ai_app_command(
+        interaction: discord.Interaction,
+        prompt: str,
+        image: Optional[discord.Attachment] = None,
+    ):
         if not _is_feature_enabled('ai'):
             await interaction.response.send_message('Gemini AI 功能目前已由管理員關閉。', ephemeral=True)
             return
@@ -2997,6 +3195,22 @@ def main():
             )
             return
 
+        image_mime: str | None = None
+        if image is not None:
+            image_mime = _resolve_ai_image_mime(image)
+            if not image_mime:
+                await interaction.response.send_message(
+                    '不支援的圖片格式，請上傳 PNG、JPG、WEBP 或 GIF 圖片。',
+                    ephemeral=True,
+                )
+                return
+            if image.size > AI_MAX_IMAGE_BYTES:
+                await interaction.response.send_message(
+                    '圖片檔案過大，請上傳 10 MB 以下的圖片。',
+                    ephemeral=True,
+                )
+                return
+
         existing_request = active_ai_requests.get(interaction.user.id)
         if existing_request is not None and not existing_request.done():
             await interaction.response.send_message(
@@ -3008,6 +3222,10 @@ def main():
         await interaction.response.defer(thinking=True)
         request_task: asyncio.Task | None = None
         try:
+            image_bytes: bytes | None = None
+            if image is not None:
+                image_bytes = await image.read()
+
             api_keys, context_lines = await asyncio.gather(
                 read_ai_api_keys(bot),
                 read_recent_ai_context(interaction),
@@ -3016,12 +3234,18 @@ def main():
                 f"{interaction.user.display_name} "
                 f"(Discord user ID: {interaction.user.id})"
             )
-            request = build_ai_request(prompt, context_lines, requester)
+            prompt_for_ai = (
+                f"{prompt}\n\n[The user also attached an image: {image.filename}]"
+                if image is not None
+                else prompt
+            )
+            request = build_ai_request(prompt_for_ai, context_lines, requester)
             logger.info(
-                "AI request started: user=%s guild=%s channel=%s question=%s",
+                "AI request started: user=%s guild=%s channel=%s has_image=%s question=%s",
                 interaction.user.id,
                 interaction.guild_id,
                 interaction.channel_id,
+                bool(image_bytes),
                 prompt,
             )
             request_task = asyncio.create_task(
@@ -3030,12 +3254,15 @@ def main():
                     request,
                     session=getattr(bot, '_http_session', None),
                     cooldowns=getattr(bot, '_ai_key_cooldowns', None),
+                    image_bytes=image_bytes,
+                    image_mime_type=image_mime,
                 )
             )
             active_ai_requests[interaction.user.id] = request_task
             answer = await request_task
+            image_note = f"\n[附圖：{image.filename}]" if image is not None else ""
             response_text = (
-                f"**{interaction.user.display_name}說：**\n{prompt}\n\n"
+                f"**{interaction.user.display_name}說：**\n{prompt}{image_note}\n\n"
                 f"**FudanBot 回覆：**\n{answer}"
             )
             chunks = split_ai_response(response_text)

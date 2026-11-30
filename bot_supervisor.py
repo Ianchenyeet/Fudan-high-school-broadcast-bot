@@ -12,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 BOT_SCRIPT = ROOT / "fudanbot" / "fudan_bot.py"
 STOP_FILE = ROOT / "fudanbot" / "bot_supervisor.stop"
+RESTART_FILE = ROOT / "fudanbot" / "bot_supervisor.restart"
 PID_FILE = ROOT / "fudanbot" / "bot_supervisor.pid"
 HEARTBEAT_FILE = ROOT / "fudanbot" / "bot_supervisor.heartbeat"
 SUPERVISOR_LOG_FILE = ROOT / "fudanbot" / "bot_supervisor.log"
@@ -68,6 +69,7 @@ def terminate_process_tree(process: subprocess.Popen) -> None:
 
 def main() -> None:
     STOP_FILE.unlink(missing_ok=True)
+    RESTART_FILE.unlink(missing_ok=True)
     HEARTBEAT_FILE.unlink(missing_ok=True)
     try:
         PID_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -121,6 +123,13 @@ def main() -> None:
                 _log("Bot stopped intentionally.")
                 STOP_FILE.unlink(missing_ok=True)
                 return
+
+            if RESTART_FILE.exists():
+                _log("Bot requested immediate restart (after /update).")
+                RESTART_FILE.unlink(missing_ok=True)
+                restart_delay = RESTART_DELAY_SECONDS
+                time.sleep(1)
+                continue
 
             if runtime < 60:
                 restart_delay = min(restart_delay * 2, MAX_RESTART_DELAY_SECONDS)
