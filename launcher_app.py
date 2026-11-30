@@ -1,4 +1,4 @@
-"""Quick Launcher & Control Panel for installed FudanBot instances."""
+"""Quick Launcher & Control Panel for installed FudanBot instances (Traditional Chinese default)."""
 from __future__ import annotations
 
 import os
@@ -19,6 +19,7 @@ from config_schema import (
 )
 
 
+FONT_FAMILY = "Microsoft JhengHei UI" if os.name == "nt" else "Segoe UI"
 ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = ROOT / CONFIG_FILENAME
 BOT_CONFIG_PATH = ROOT / "fudanbot" / CONFIG_FILENAME
@@ -28,6 +29,71 @@ STOP_FILE = ROOT / "fudanbot" / "bot_supervisor.stop"
 BOT_LOG_FILE = ROOT / "fudanbot" / "bot.log"
 SUPERVISOR_LOG_FILE = ROOT / "fudanbot" / "bot_supervisor.log"
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+STRINGS = {
+    "zh_TW": {
+        "title": "FudanBot 快速啟動與控制台",
+        "header": "FudanBot 控制台",
+        "lang_btn": "🌐 English",
+        "running": "● 執行中 (PID {pid})",
+        "stopped": "○ 已停止",
+        "info": "已啟用功能：{features}  |  設定檔：{path}",
+        "start": "▶ 啟動機器人",
+        "stop": "⏹ 停止機器人",
+        "restart": "🔄 重新啟動",
+        "import": "📂 匯入設定",
+        "export": "💾 匯出備份",
+        "settings": "⚙️ 編輯設定",
+        "logs_lbl": "最近執行日誌 (bot.log)",
+        "refresh_logs": "🔄 重新整理日誌",
+        "no_logs": "目前尚無日誌紀錄。",
+        "missing_tok_t": "缺少 Token",
+        "missing_tok": "尚未設定 Discord Bot Token，請先點擊「編輯設定」或「匯入設定」。",
+        "imported_t": "匯入成功",
+        "imported": "已匯入並儲存設定，若機器人正在執行請點擊「重新啟動」以套用。",
+        "exported_t": "匯出成功",
+        "exported": "已儲存設定檔備份至：\n{path}",
+        "dlg_title": "FudanBot 設定",
+        "save": "儲存",
+        "cancel": "取消",
+        "f_bc": "廣播監控",
+        "f_hw": "功課截圖",
+        "f_ai": "Gemini AI",
+        "f_log": "Discord 日誌",
+        "none": "無",
+    },
+    "en": {
+        "title": "FudanBot Quick Launcher",
+        "header": "FudanBot Control Panel",
+        "lang_btn": "🌐 繁體中文",
+        "running": "● Running (PID {pid})",
+        "stopped": "○ Stopped",
+        "info": "Features: {features}  |  Config: {path}",
+        "start": "▶ Start Bot",
+        "stop": "⏹ Stop Bot",
+        "restart": "🔄 Restart",
+        "import": "📂 Import Config",
+        "export": "💾 Export Backup",
+        "settings": "⚙️ Edit Settings",
+        "logs_lbl": "Recent Logs (bot.log)",
+        "refresh_logs": "🔄 Refresh Logs",
+        "no_logs": "No logs recorded yet.",
+        "missing_tok_t": "Missing Token",
+        "missing_tok": "No Discord Bot Token is configured. Please Edit Settings or Import Config first.",
+        "imported_t": "Imported",
+        "imported": "Configuration imported and saved. Restart the bot to apply changes.",
+        "exported_t": "Exported",
+        "exported": "Saved config backup to:\n{path}",
+        "dlg_title": "FudanBot Settings",
+        "save": "Save",
+        "cancel": "Cancel",
+        "f_bc": "Broadcast",
+        "f_hw": "Homework",
+        "f_ai": "AI",
+        "f_log": "Logging",
+        "none": "None",
+    },
+}
 
 
 def _get_runtime_python(*, windowless: bool = True) -> str:
@@ -101,11 +167,10 @@ def stop_supervisor() -> None:
 
 
 class SettingsDialog(tk.Toplevel):
-    def __init__(self, parent: tk.Tk, current_cfg: dict, on_saved) -> None:
+    def __init__(self, parent: tk.Tk, current_cfg: dict, lang: str, on_saved) -> None:
         super().__init__(parent)
-        self.title("FudanBot Settings")
-        self.geometry("540x520")
-        self.resizable(True, True)
+        self.title(STRINGS[lang]["dlg_title"])
+        self.geometry("540x540")
         self.transient(parent)
         self.grab_set()
         self.cfg = dict(current_cfg)
@@ -134,27 +199,28 @@ class SettingsDialog(tk.Toplevel):
 
         rows = [
             ("Discord Token:", "DISCORD_TOKEN"),
-            ("Owner User ID:", "OWNER_USER_ID"),
-            ("Command Prefix:", "BOT_PREFIX"),
-            ("Web Username:", "WEB_USERNAME"),
-            ("Web Password:", "WEB_PASSWORD"),
-            ("Broadcast URL:", "BROADCAST_PAGE"),
-            ("Check Interval (s):", "CHECK_INTERVAL"),
-            ("AI Access Role ID:", "AI_ACCESS_ROLE_ID"),
-            ("AI Model:", "AI_MODEL"),
+            ("擁有者 User ID:" if lang == "zh_TW" else "Owner User ID:", "OWNER_USER_ID"),
+            ("指令前綴:" if lang == "zh_TW" else "Command Prefix:", "BOT_PREFIX"),
+            ("登入帳號:" if lang == "zh_TW" else "Web Username:", "WEB_USERNAME"),
+            ("登入密碼:" if lang == "zh_TW" else "Web Password:", "WEB_PASSWORD"),
+            ("廣播列表網址:" if lang == "zh_TW" else "Broadcast URL:", "BROADCAST_PAGE"),
+            ("檢查間隔(秒):" if lang == "zh_TW" else "Check Interval (s):", "CHECK_INTERVAL"),
+            ("AI 身分組 ID:" if lang == "zh_TW" else "AI Access Role ID:", "AI_ACCESS_ROLE_ID"),
+            ("Gemini 模型:" if lang == "zh_TW" else "AI Model:", "AI_MODEL"),
         ]
         for idx, (label, key) in enumerate(rows):
             ttk.Label(body, text=label).grid(row=idx, column=0, sticky="w", pady=3, padx=(0, 8))
             ttk.Entry(body, textvariable=self.vars[key]).grid(row=idx, column=1, sticky="ew", pady=3)
 
         r = len(rows)
-        for key, label in (
-            ("ENABLE_BROADCAST", "Enable Broadcast Monitor"),
-            ("ENABLE_HOMEWORK", "Enable Homework Screenshots"),
-            ("ENABLE_AI", "Enable Gemini AI Assistant"),
-            ("ENABLE_DISCORD_LOGGING", "Enable Discord bot-log"),
-            ("HEADLESS", "Run browser headless"),
-        ):
+        checks = (
+            ("ENABLE_BROADCAST", "啟用校內廣播監控" if lang == "zh_TW" else "Enable Broadcast Monitor"),
+            ("ENABLE_HOMEWORK", "啟用功課定時截圖" if lang == "zh_TW" else "Enable Homework Screenshots"),
+            ("ENABLE_AI", "啟用 Gemini AI 助理" if lang == "zh_TW" else "Enable Gemini AI Assistant"),
+            ("ENABLE_DISCORD_LOGGING", "啟用 Discord 日誌 (bot-log)" if lang == "zh_TW" else "Enable Discord bot-log"),
+            ("HEADLESS", "使用無頭背景模式執行瀏覽器" if lang == "zh_TW" else "Run browser headless"),
+        )
+        for key, label in checks:
             ttk.Checkbutton(body, text=label, variable=self.vars[key]).grid(
                 row=r, column=0, columnspan=2, sticky="w", pady=2
             )
@@ -162,8 +228,8 @@ class SettingsDialog(tk.Toplevel):
 
         btns = ttk.Frame(body)
         btns.grid(row=r, column=0, columnspan=2, sticky="e", pady=(12, 0))
-        ttk.Button(btns, text="Cancel", command=self.destroy).pack(side="right", padx=(6, 0))
-        ttk.Button(btns, text="Save", command=self._save).pack(side="right")
+        ttk.Button(btns, text=STRINGS[lang]["cancel"], command=self.destroy).pack(side="right", padx=(6, 0))
+        ttk.Button(btns, text=STRINGS[lang]["save"], command=self._save).pack(side="right")
 
     def _save(self) -> None:
         updated = dict(self.cfg)
@@ -180,17 +246,30 @@ class SettingsDialog(tk.Toplevel):
 class LauncherApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("FudanBot Quick Launcher")
-        self.root.geometry("720x520")
-        self.root.minsize(640, 440)
+        self.lang = "zh_TW"
+        self.root.geometry("760x540")
+        self.root.minsize(680, 460)
+        self.root.configure(bg="#F7F9FC")
+
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("vista")
+        except tk.TclError:
+            pass
+        style.configure(".", font=(FONT_FAMILY, 9))
 
         self.cfg = self._load_current_config()
-        self.var_status = tk.StringVar(value="Checking...")
+        self.var_status = tk.StringVar(value="")
         self.var_info = tk.StringVar(value="")
 
         self._build_ui()
+        self._apply_language()
         self._refresh_status()
         self._refresh_logs()
+
+    def _tr(self, key: str, **kwargs) -> str:
+        text = STRINGS[self.lang].get(key, key)
+        return text.format(**kwargs) if kwargs else text
 
     def _load_current_config(self) -> dict:
         candidates = [CONFIG_PATH, BOT_CONFIG_PATH]
@@ -206,73 +285,114 @@ class LauncherApp:
         return normalize_config({})
 
     def _build_ui(self) -> None:
-        top = ttk.Frame(self.root, padding=14)
+        top = tk.Frame(self.root, bg="#FFFFFF", padx=16, pady=14)
         top.pack(fill="x")
 
-        title_row = ttk.Frame(top)
+        title_row = tk.Frame(top, bg="#FFFFFF")
         title_row.pack(fill="x")
-        ttk.Label(title_row, text="FudanBot Control Panel", font=("Segoe UI", 14, "bold")).pack(side="left")
-        self.lbl_status = ttk.Label(
+        self.lbl_header = tk.Label(
+            title_row,
+            text="",
+            bg="#FFFFFF",
+            fg="#1E293B",
+            font=(FONT_FAMILY, 14, "bold"),
+        )
+        self.lbl_header.pack(side="left")
+        self.btn_lang = ttk.Button(title_row, text="", command=self._toggle_language)
+        self.btn_lang.pack(side="right")
+        self.lbl_status = tk.Label(
             title_row,
             textvariable=self.var_status,
-            font=("Segoe UI", 10, "bold"),
+            bg="#FFFFFF",
+            font=(FONT_FAMILY, 10, "bold"),
         )
-        self.lbl_status.pack(side="right")
+        self.lbl_status.pack(side="right", padx=(0, 12))
 
-        ttk.Label(top, textvariable=self.var_info, foreground="#555555").pack(anchor="w", pady=(4, 10))
+        tk.Label(
+            top,
+            textvariable=self.var_info,
+            bg="#FFFFFF",
+            fg="#64748B",
+            font=(FONT_FAMILY, 9),
+        ).pack(anchor="w", pady=(4, 10))
 
-        ctrl_row = ttk.Frame(top)
+        ctrl_row = tk.Frame(top, bg="#FFFFFF")
         ctrl_row.pack(fill="x")
-        self.btn_start = ttk.Button(ctrl_row, text="Start Bot", command=self._on_start)
+        self.btn_start = ttk.Button(ctrl_row, text="", command=self._on_start)
         self.btn_start.pack(side="left")
-        self.btn_stop = ttk.Button(ctrl_row, text="Stop Bot", command=self._on_stop)
+        self.btn_stop = ttk.Button(ctrl_row, text="", command=self._on_stop)
         self.btn_stop.pack(side="left", padx=(6, 0))
-        self.btn_restart = ttk.Button(ctrl_row, text="Restart Bot", command=self._on_restart)
+        self.btn_restart = ttk.Button(ctrl_row, text="", command=self._on_restart)
         self.btn_restart.pack(side="left", padx=(6, 0))
 
-        ttk.Button(ctrl_row, text="Edit Settings", command=self._on_edit_settings).pack(side="right")
-        ttk.Button(ctrl_row, text="Export Config", command=self._on_export).pack(side="right", padx=(0, 6))
-        ttk.Button(ctrl_row, text="Import Config", command=self._on_import).pack(side="right", padx=(0, 6))
+        self.btn_settings = ttk.Button(ctrl_row, text="", command=self._on_edit_settings)
+        self.btn_settings.pack(side="right")
+        self.btn_export = ttk.Button(ctrl_row, text="", command=self._on_export)
+        self.btn_export.pack(side="right", padx=(0, 6))
+        self.btn_import = ttk.Button(ctrl_row, text="", command=self._on_import)
+        self.btn_import.pack(side="right", padx=(0, 6))
 
-        ttk.Separator(self.root, orient="horizontal").pack(fill="x")
+        tk.Frame(self.root, bg="#DCE3EE", height=1).pack(fill="x")
 
         log_frame = ttk.Frame(self.root, padding=14)
         log_frame.pack(fill="both", expand=True)
         log_hdr = ttk.Frame(log_frame)
         log_hdr.pack(fill="x", pady=(0, 6))
-        ttk.Label(log_hdr, text="Recent Logs (bot.log)").pack(side="left")
-        ttk.Button(log_hdr, text="Refresh Logs", command=self._refresh_logs).pack(side="right")
+        self.lbl_logs = ttk.Label(log_hdr, text="", font=(FONT_FAMILY, 9, "bold"))
+        self.lbl_logs.pack(side="left")
+        self.btn_refresh_logs = ttk.Button(log_hdr, text="", command=self._refresh_logs)
+        self.btn_refresh_logs.pack(side="right")
 
         self.txt_logs = scrolledtext.ScrolledText(log_frame, state="disabled", font=("Consolas", 9))
         self.txt_logs.pack(fill="both", expand=True)
 
-    def _refresh_status(self) -> None:
-        pid = _read_supervisor_pid()
+    def _toggle_language(self) -> None:
+        self.lang = "en" if self.lang == "zh_TW" else "zh_TW"
+        self._apply_language()
+
+    def _apply_language(self) -> None:
+        self.root.title(self._tr("title"))
+        self.lbl_header.configure(text=self._tr("header"))
+        self.btn_lang.configure(text=self._tr("lang_btn"))
+        self.btn_start.configure(text=self._tr("start"))
+        self.btn_stop.configure(text=self._tr("stop"))
+        self.btn_restart.configure(text=self._tr("restart"))
+        self.btn_import.configure(text=self._tr("import"))
+        self.btn_export.configure(text=self._tr("export"))
+        self.btn_settings.configure(text=self._tr("settings"))
+        self.lbl_logs.configure(text=self._tr("logs_lbl"))
+        self.btn_refresh_logs.configure(text=self._tr("refresh_logs"))
+        self._update_status_labels(_read_supervisor_pid())
+
+    def _update_status_labels(self, pid: int | None) -> None:
         if pid is not None:
-            self.var_status.set(f"● Running (PID {pid})")
-            self.lbl_status.configure(foreground="#1b7f3b")
+            self.var_status.set(self._tr("running", pid=pid))
+            self.lbl_status.configure(foreground="#16A34A")
             self.btn_start.configure(state="disabled")
             self.btn_stop.configure(state="normal")
             self.btn_restart.configure(state="normal")
         else:
-            self.var_status.set("○ Stopped")
-            self.lbl_status.configure(foreground="#a1260d")
+            self.var_status.set(self._tr("stopped"))
+            self.lbl_status.configure(foreground="#DC2626")
             self.btn_start.configure(state="normal")
             self.btn_stop.configure(state="disabled")
             self.btn_restart.configure(state="disabled")
 
         features = []
         if self.cfg.get("ENABLE_BROADCAST"):
-            features.append("Broadcast")
+            features.append(self._tr("f_bc"))
         if self.cfg.get("ENABLE_HOMEWORK"):
-            features.append("Homework")
+            features.append(self._tr("f_hw"))
         if self.cfg.get("ENABLE_AI"):
-            features.append("AI")
+            features.append(self._tr("f_ai"))
         if self.cfg.get("ENABLE_DISCORD_LOGGING"):
-            features.append("Logging")
+            features.append(self._tr("f_log"))
         self.var_info.set(
-            f"Features: {', '.join(features) or 'None'}  |  Config: {CONFIG_PATH}"
+            self._tr("info", features=", ".join(features) or self._tr("none"), path=CONFIG_PATH)
         )
+
+    def _refresh_status(self) -> None:
+        self._update_status_labels(_read_supervisor_pid())
         self.root.after(3000, self._refresh_status)
 
     def _refresh_logs(self) -> None:
@@ -288,33 +408,33 @@ class LauncherApp:
                     pass
         self.txt_logs.configure(state="normal")
         self.txt_logs.delete("1.0", "end")
-        self.txt_logs.insert("1.0", "\n".join(lines) if lines else "No logs recorded yet.")
+        self.txt_logs.insert("1.0", "\n".join(lines) if lines else self._tr("no_logs"))
         self.txt_logs.see("end")
         self.txt_logs.configure(state="disabled")
 
     def _on_start(self) -> None:
         if not self.cfg.get("DISCORD_TOKEN"):
-            messagebox.showwarning("Missing Token", "No Discord Bot Token is configured. Please Edit Settings or Import Config first.")
+            messagebox.showwarning(self._tr("missing_tok_t"), self._tr("missing_tok"))
             return
         start_supervisor()
-        self.root.after(800, self._refresh_status)
+        self.root.after(800, lambda: self._update_status_labels(_read_supervisor_pid()))
 
     def _on_stop(self) -> None:
         stop_supervisor()
-        self.root.after(500, self._refresh_status)
+        self.root.after(500, lambda: self._update_status_labels(_read_supervisor_pid()))
 
     def _on_restart(self) -> None:
         stop_supervisor()
         time.sleep(0.5)
         start_supervisor()
-        self.root.after(800, self._refresh_status)
+        self.root.after(800, lambda: self._update_status_labels(_read_supervisor_pid()))
 
     def _on_edit_settings(self) -> None:
-        SettingsDialog(self.root, self.cfg, lambda new_cfg: setattr(self, "cfg", new_cfg))
+        SettingsDialog(self.root, self.cfg, self.lang, lambda new_cfg: setattr(self, "cfg", new_cfg))
 
     def _on_import(self) -> None:
         path = filedialog.askopenfilename(
-            title="Import FudanBot Config",
+            title=self._tr("import"),
             filetypes=[
                 ("FudanBot Config Files", "*.json *.py"),
                 ("JSON Config", "*.json"),
@@ -329,13 +449,13 @@ class LauncherApp:
             if BOT_CONFIG_PATH.parent.is_dir():
                 save_config_json(BOT_CONFIG_PATH, loaded)
             self.cfg = loaded
-            messagebox.showinfo("Imported", "Configuration imported and saved. Restart the bot to apply changes.")
+            messagebox.showinfo(self._tr("imported_t"), self._tr("imported"))
         except Exception as exc:
-            messagebox.showerror("Import Failed", str(exc))
+            messagebox.showerror("Error", str(exc))
 
     def _on_export(self) -> None:
         path = filedialog.asksaveasfilename(
-            title="Export FudanBot Config Backup",
+            title=self._tr("export"),
             initialfile="fudanbot_config.json",
             defaultextension=".json",
             filetypes=[
@@ -347,9 +467,9 @@ class LauncherApp:
             return
         try:
             export_config_file(Path(path), self.cfg)
-            messagebox.showinfo("Exported", f"Saved config backup to:\n{path}")
+            messagebox.showinfo(self._tr("exported_t"), self._tr("exported", path=path))
         except Exception as exc:
-            messagebox.showerror("Export Failed", str(exc))
+            messagebox.showerror("Error", str(exc))
 
 
 def main() -> None:
