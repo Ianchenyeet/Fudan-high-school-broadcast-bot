@@ -1,0 +1,16 @@
+# Local runtime, secrets, and caches (never commit tokens or runtime state)
+runtime/
+.venv/
+__pycache__/
+*.pyc
+fudanbot_config.json
+fudanbot/fudanbot_config.json
+bot379_config.json
+fudanbot/bot.log*
+fudanbot/bot_supervisor.log
+fudanbot/bot_supervisor.pid
+fudanbot/bot_supervisor.stop
+fudanbot/bot_supervisor.heartbeat
+fudanbot/homework_schedule.json
+fudanbot/user_references.json
+fudanbot/seen_confirmed.json
