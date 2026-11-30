@@ -26,6 +26,33 @@ class DiscordLogHandler(logging.Handler):
         self._queue_lock = threading.Lock()
         self._flush_scheduled = False
 
+    def _get_running_loop(self) -> asyncio.AbstractEventLoop | None:
+        loop = getattr(self.bot, 'loop', None)
+        try:
+            if isinstance(loop, asyncio.AbstractEventLoop) and loop.is_running():
+                return loop
+        except Exception:
+            pass
+        try:
+            return asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+
+    def schedule_flush(self) -> None:
+        with self._queue_lock:
+            if self._flush_scheduled or not self._pending_messages or not getattr(self, 'enabled', True):
+                return
+            self._flush_scheduled = True
+        try:
+            loop = self._get_running_loop()
+            if loop is not None:
+                asyncio.run_coroutine_threadsafe(self._flush_after_delay(), loop)
+                return
+        except Exception:
+            pass
+        with self._queue_lock:
+            self._flush_scheduled = False
+
     def emit(self, record: logging.LogRecord) -> None:
         try:
             if not getattr(self, 'enabled', True):
@@ -33,20 +60,7 @@ class DiscordLogHandler(logging.Handler):
             msg = self.format(record)
             with self._queue_lock:
                 self._pending_messages.append(msg)
-                if self._flush_scheduled:
-                    return
-                self._flush_scheduled = True
-            loop = getattr(self.bot, 'loop', None)
-            if loop and loop.is_running():
-                try:
-                    # Batch logs for a short window so each log does not create a request.
-                    asyncio.run_coroutine_threadsafe(self._flush_after_delay(), loop)
-                except Exception:
-                    with self._queue_lock:
-                        self._flush_scheduled = False
-            else:
-                with self._queue_lock:
-                    self._flush_scheduled = False
+            self.schedule_flush()
         except Exception:
             self.handleError(record)
 
@@ -59,24 +73,9 @@ class DiscordLogHandler(logging.Handler):
             if messages:
                 await self._send(self._compact(messages))
         finally:
-            reschedule = False
             with self._queue_lock:
-                if self._pending_messages and getattr(self, 'enabled', True):
-                    self._flush_scheduled = True
-                    reschedule = True
-                else:
-                    self._flush_scheduled = False
-            if reschedule:
-                loop = getattr(self.bot, 'loop', None)
-                if loop and loop.is_running():
-                    try:
-                        asyncio.run_coroutine_threadsafe(self._flush_after_delay(), loop)
-                    except Exception:
-                        with self._queue_lock:
-                            self._flush_scheduled = False
-                else:
-                    with self._queue_lock:
-                        self._flush_scheduled = False
+                self._flush_scheduled = False
+            self.schedule_flush()
 
     @staticmethod
     def _compact(messages: list[str]) -> str:
@@ -194,6 +193,7 @@ def setup(
                     await ctx.send("You don't have permission to toggle logging.")
                     return
                 handler.enabled = True
+                handler.schedule_flush()
                 await ctx.send('Logging resumed.')
             except Exception:
                 return

@@ -2634,6 +2634,9 @@ def main():
     @bot.event
     async def on_ready():
         logger.info("Logged in as %s", bot.user)
+        log_handler = getattr(bot, '_discord_log_handler', None)
+        if log_handler is not None and hasattr(log_handler, 'schedule_flush'):
+            log_handler.schedule_flush()
         if not getattr(bot, '_heartbeat_task', None) or bot._heartbeat_task.done():
             bot._heartbeat_task = bot.loop.create_task(supervisor_heartbeat())
         if _is_feature_enabled('homework'):
