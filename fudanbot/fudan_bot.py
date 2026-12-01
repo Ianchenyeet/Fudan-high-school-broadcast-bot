@@ -189,6 +189,18 @@ def mark_seen_confirmed(seen: OrderedDict[str, None], key: str, *, persist: bool
         save_seen_confirmed(seen)
 
 
+def build_broadcast_content_key(item: dict) -> str:
+    """Build a stable deduplication key from broadcast content, ignoring shifting 編號."""
+    cells = item.get('cells')
+    if isinstance(cells, list) and len(cells) >= 5:
+        stable_parts = [' '.join(str(cell or '').split()) for cell in cells[1:5]]
+        if any(stable_parts):
+            payload = '|'.join(stable_parts)
+            return 'content:' + hashlib.sha256(payload.encode('utf-8')).hexdigest()
+    raw_text = ' '.join(str(item.get('text') or '').split())
+    return 'content:' + hashlib.sha256(raw_text.encode('utf-8')).hexdigest()
+
+
 def has_ai_access(interaction: discord.Interaction) -> bool:
     if interaction.guild is None:
         return False
@@ -1956,20 +1968,18 @@ async def perform_initial_check(bot: commands.Bot, page: Page, seen: OrderedDict
         rows_loc = table.locator(row_selector)
         candidates = []
         for item in reversed(scraped_rows):
-            bid = item.get('bianhao')
-            status = item.get('status', '')
             has_confirm_btn = bool(item.get('has_confirm'))
-            if not ((status and '確認' in status) or has_confirm_btn):
+            if not has_confirm_btn:
                 continue
-            row_txt = item.get('text', '')
-            key = bid or hashlib.sha256(row_txt.encode('utf-8')).hexdigest()
-            candidates.append((item, key, has_confirm_btn))
+            key = build_broadcast_content_key(item)
+            label = str(item.get('bianhao') or key[:12])
+            candidates.append((item, key, label, has_confirm_btn))
 
-        logger.info("Initial check: found %d confirmed candidate row(s)", len(candidates))
+        logger.info("Initial check: found %d unconfirmed broadcast candidate(s)", len(candidates))
         if not candidates:
             return
 
-        for item, key, has_confirm_btn in candidates:
+        for item, key, label, has_confirm_btn in candidates:
             try:
                 if key in seen:
                     continue
@@ -1977,27 +1987,27 @@ async def perform_initial_check(bot: commands.Bot, page: Page, seen: OrderedDict
                 captured = await _confirm_and_capture_row(
                     page,
                     row,
-                    key,
+                    label,
                     has_confirm_btn=has_confirm_btn,
                     cell_texts=item.get('cells'),
                     download_files=False,
                 )
                 if not captured:
-                    logger.warning("Failed to capture screenshot for initial broadcast %s, skipping", key[:8])
+                    logger.warning("Failed to capture screenshot for initial broadcast %s, skipping", label[:12])
                     continue
                 img_bytes, broadcast_text, files, attachments = captured
-                logger.info("Initial check broadcast %s: found %d file(s)", key[:8], len(files))
-                logger.info("Initial broadcast text for %s: %s", key[:8], (broadcast_text or '')[:1000])
+                logger.info("Initial check broadcast %s: found %d file(s)", label[:12], len(files))
+                logger.info("Initial broadcast text for %s: %s", label[:12], (broadcast_text or '')[:1000])
                 await send_image_to_channel(
                     bot,
                     img_bytes,
-                    f"broadcast_{key[:8]}_r{refresh_count}.png",
+                    f"broadcast_{label[:12]}_r{refresh_count}.png",
                     broadcast_text,
                     attachments=attachments,
                 )
                 mark_seen_confirmed(seen, key)
             except Exception:
-                logger.exception("Error processing initial confirmed broadcast %s", key[:8])
+                logger.exception("Error processing initial unconfirmed broadcast %s", label[:12])
     except Exception:
         logger.exception("Initial broadcast check failed")
 
@@ -2339,40 +2349,39 @@ async def monitor_loop(bot: commands.Bot):
 
                         unseen = []
                         for item in reversed(scraped_rows):
-                            bid = item.get('bianhao')
-                            st = item.get('status', '')
                             has_confirm_btn = bool(item.get('has_confirm'))
-                            if not ((st and '確認' in st) or has_confirm_btn):
+                            if not has_confirm_btn:
                                 continue
-                            key = bid or hashlib.sha256((item.get('text') or '').encode('utf-8')).hexdigest()
+                            key = build_broadcast_content_key(item)
+                            label = str(item.get('bianhao') or key[:12])
                             if key in seen_confirmed:
-                                logger.debug("Skipping already-processed confirmed 廣播 %s", str(key)[:8])
+                                logger.debug("Skipping already-processed 廣播 %s (%s)", label[:12], key[:16])
                                 continue
-                            unseen.append((item, key, has_confirm_btn))
+                            unseen.append((item, key, label, has_confirm_btn))
 
                         if unseen and table is not None:
                             rows_loc = table.locator(row_selector)
-                            for item, key, has_confirm_btn in unseen:
+                            for item, key, label, has_confirm_btn in unseen:
                                 try:
                                     row = rows_loc.nth(item['dom_index'])
                                     captured = await _confirm_and_capture_row(
                                         page,
                                         row,
-                                        key,
+                                        label,
                                         has_confirm_btn=has_confirm_btn,
                                         cell_texts=item.get('cells'),
                                         download_files=False,
                                     )
                                     if not captured:
-                                        logger.warning("Failed to capture screenshot for broadcast %s, skipping", key[:8])
+                                        logger.warning("Failed to capture screenshot for broadcast %s, skipping", label[:12])
                                         continue
                                     img_bytes, broadcast_text, file_links, _ = captured
-                                    logger.info("Sending new 廣播 %s to Discord (refresh #%d)", key[:8], refresh_count)
-                                    filename = f"broadcast_{key[:8]}_r{refresh_count}.png"
+                                    logger.info("Sending new 廣播 %s to Discord (refresh #%d)", label[:12], refresh_count)
+                                    filename = f"broadcast_{label[:12]}_r{refresh_count}.png"
                                     to_send.append((img_bytes, filename, broadcast_text, file_links, key))
                                     mark_seen_confirmed(seen_confirmed, key)
                                 except Exception:
-                                    logger.exception("Error processing new 廣播 %s", key[:8])
+                                    logger.exception("Error processing new 廣播 %s", label[:12])
 
                 except Exception:
                     logger.exception("Error during locked page interaction")
