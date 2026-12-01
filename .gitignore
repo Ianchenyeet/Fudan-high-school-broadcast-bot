@@ -11,6 +11,8 @@ fudanbot/bot.log*
 fudanbot/bot_supervisor.log
 fudanbot/bot_supervisor.pid
 fudanbot/bot_supervisor.stop
+fudanbot/bot_supervisor.restart
+fudanbot/bot_supervisor.crash
 fudanbot/bot_supervisor.heartbeat
 fudanbot/homework_schedule.json
 fudanbot/user_references.json

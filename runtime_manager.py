@@ -304,11 +304,14 @@ def _run_logged(
     command: list[str],
     cwd: Path,
     log_cb: LogCallback,
+    *,
+    env: dict[str, str] | None = None,
 ) -> None:
     log_cb("$ " + subprocess.list2cmdline(command))
     proc = subprocess.Popen(
         command,
         cwd=str(cwd),
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -331,6 +334,7 @@ def install_dependencies(
     install_dir: Path,
     *,
     enable_broadcast: bool,
+    portable_mode: bool = False,
     log_cb: LogCallback,
     progress_cb: ProgressCallback | None = None,
 ) -> None:
@@ -361,12 +365,41 @@ def install_dependencies(
     if enable_broadcast:
         if progress_cb:
             progress_cb(85.0, "Installing Playwright Chromium browser...")
-        _run_logged([str(python_exe), "-m", "playwright", "install", "chromium"], install_dir, log_cb)
+        pw_env: dict[str, str] | None = None
+        if portable_mode:
+            browsers_dir = install_dir / "runtime" / "playwright-browsers"
+            browsers_dir.mkdir(parents=True, exist_ok=True)
+            pw_env = dict(os.environ)
+            pw_env["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers_dir)
+            log_cb(f"Portable mode: storing Chromium in {browsers_dir}")
+        _run_logged(
+            [str(python_exe), "-m", "playwright", "install", "chromium"],
+            install_dir,
+            log_cb,
+            env=pw_env,
+        )
     else:
         log_cb("Broadcast feature disabled — skipping Playwright Chromium download.")
 
     if progress_cb:
         progress_cb(95.0, "Dependencies installed")
+
+
+def create_portable_launcher_bat(install_dir: Path, log_cb: LogCallback) -> Path:
+    """Create a drive-letter-independent FudanBot.bat launcher inside install_dir."""
+    bat_path = install_dir / "FudanBot.bat"
+    bat_content = (
+        "@echo off\r\n"
+        "setlocal\r\n"
+        "if exist \"%~dp0runtime\\playwright-browsers\" (\r\n"
+        "    set \"PLAYWRIGHT_BROWSERS_PATH=%~dp0runtime\\playwright-browsers\"\r\n"
+        ")\r\n"
+        "start \"\" \"%~dp0runtime\\python\\pythonw.exe\" \"%~dp0launcher_app.py\"\r\n"
+        "endlocal\r\n"
+    )
+    bat_path.write_text(bat_content, encoding="utf-8")
+    log_cb(f"Created portable launcher: {bat_path}")
+    return bat_path
 
 
 def _create_windows_shortcut(

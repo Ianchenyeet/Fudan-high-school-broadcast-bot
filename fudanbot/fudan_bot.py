@@ -60,6 +60,7 @@ ENABLE_BROADCAST = bool(getattr(config, 'ENABLE_BROADCAST', True))
 ENABLE_HOMEWORK = bool(getattr(config, 'ENABLE_HOMEWORK', False))
 ENABLE_AI = bool(getattr(config, 'ENABLE_AI', False))
 ENABLE_DISCORD_LOGGING = bool(getattr(config, 'ENABLE_DISCORD_LOGGING', True))
+ENABLE_WATCHDOG_ALERTS = bool(getattr(config, 'ENABLE_WATCHDOG_ALERTS', False))
 
 OWNER_USER_ID = int(getattr(config, 'OWNER_USER_ID', 0) or 0)
 TARGET_CHANNEL_ID = int(getattr(config, 'TARGET_CHANNEL_ID', 0) or 0)
@@ -71,6 +72,7 @@ USER_REFERENCES_MARKER = 'fudanbot-data:user-references'
 HOMEWORK_SETTINGS_MARKER = 'fudanbot-data:homework-settings'
 SUPERVISOR_STOP_FILE = Path(__file__).with_name('bot_supervisor.stop')
 SUPERVISOR_RESTART_FILE = Path(__file__).with_name('bot_supervisor.restart')
+SUPERVISOR_CRASH_FILE = Path(__file__).with_name('bot_supervisor.crash')
 SUPERVISOR_HEARTBEAT_FILE = Path(__file__).with_name('bot_supervisor.heartbeat')
 DISCORD_MAX_MESSAGE_LENGTH = 1950
 SEEN_CONFIRMED_MAX_SIZE = 5000
@@ -2287,6 +2289,36 @@ async def _close_playwright_resources(context=None, browser=None, playwright=Non
                 pass
 
 
+async def send_watchdog_alert(bot: commands.Bot, message: str) -> None:
+    """Send an optional health/error alert pinging the configured owner."""
+    features = getattr(bot, '_features', None)
+    if features is not None and not features.get('watchdog', False):
+        return
+    if features is None and not ENABLE_WATCHDOG_ALERTS:
+        return
+
+    target_ch = None
+    log_ch_id = int(getattr(config, 'LOG_CHANNEL_ID', 0) or 0)
+    if log_ch_id > 0:
+        target_ch = await get_data_channel(bot, log_ch_id)
+    if target_ch is None:
+        log_name = str(getattr(config, 'LOG_CHANNEL_NAME', 'bot-log') or 'bot-log')
+        for guild in getattr(bot, 'guilds', []):
+            ch = discord.utils.get(guild.text_channels, name=log_name)
+            if ch is not None:
+                target_ch = ch
+                break
+    if target_ch is None:
+        return
+
+    mention = f"<@{OWNER_USER_ID}> " if OWNER_USER_ID > 0 else ""
+    text = f"{mention}⚠️ **FudanBot 異常告警**\n{message}"
+    try:
+        await target_ch.send(text[:DISCORD_MAX_MESSAGE_LENGTH])
+    except Exception:
+        logger.debug("Could not send watchdog alert to Discord", exc_info=True)
+
+
 async def monitor_loop(bot: commands.Bot):
     seen_confirmed = load_seen_confirmed()
     lock = _get_bot_lock(bot, '_monitor_lock')
@@ -2294,8 +2326,11 @@ async def monitor_loop(bot: commands.Bot):
     browser = None
     context = None
     page = None
+    consecutive_login_failures = 0
+    last_login_alert_at = 0.0
 
     async def _start_browser_session() -> tuple[object, object, object, Page]:
+        nonlocal consecutive_login_failures, last_login_alert_at
         pw = await async_playwright().start()
         br = await pw.chromium.launch(headless=config.HEADLESS)
         ctx = await br.new_context()
@@ -2304,8 +2339,20 @@ async def monitor_loop(bot: commands.Bot):
 
         logged_in = await attempt_login(pg)
         if not logged_in:
-            logger.warning("Login may have failed — continuing and attempting to proceed")
+            consecutive_login_failures += 1
+            logger.warning(
+                "Login may have failed (consecutive=%d) — continuing and attempting to proceed",
+                consecutive_login_failures,
+            )
+            now_mono = time.monotonic()
+            if consecutive_login_failures >= 3 and (now_mono - last_login_alert_at) >= 1800:
+                last_login_alert_at = now_mono
+                await send_watchdog_alert(
+                    bot,
+                    f"校內廣播系統連續登入失敗 {consecutive_login_failures} 次，請確認學校網站或帳密是否正常。",
+                )
         else:
+            consecutive_login_failures = 0
             logger.info("Login attempt finished (may be logged in)")
 
         await ensure_broadcast_page_locked(pg)
@@ -2488,6 +2535,7 @@ def main():
         'homework': ENABLE_HOMEWORK,
         'ai': ENABLE_AI,
         'logging': ENABLE_DISCORD_LOGGING,
+        'watchdog': ENABLE_WATCHDOG_ALERTS,
     }
 
     def _is_feature_enabled(name: str) -> bool:
@@ -2505,6 +2553,7 @@ def main():
             'homework': '功課截圖 (homework)',
             'ai': 'Gemini AI (ai)',
             'logging': 'Discord 日誌 (logging)',
+            'watchdog': '異常告警 (watchdog)',
         }
         return '\n'.join(
             f"• {label}: {'🟢 開啟 (ON)' if bot._features.get(key) else '🔴 關閉 (OFF)'}"
@@ -2604,6 +2653,7 @@ def main():
             'ENABLE_HOMEWORK': bool(bot._features['homework']),
             'ENABLE_AI': bool(bot._features['ai']),
             'ENABLE_DISCORD_LOGGING': bool(bot._features['logging']),
+            'ENABLE_WATCHDOG_ALERTS': bool(bot._features['watchdog']),
         })
 
     def _attach_discord_log_handler() -> None:
@@ -2664,6 +2714,16 @@ def main():
         log_handler = getattr(bot, '_discord_log_handler', None)
         if log_handler is not None and hasattr(log_handler, 'schedule_flush'):
             log_handler.schedule_flush()
+        if SUPERVISOR_CRASH_FILE.is_file():
+            try:
+                crash_detail = SUPERVISOR_CRASH_FILE.read_text(encoding='utf-8').strip()
+            except OSError:
+                crash_detail = 'unknown'
+            SUPERVISOR_CRASH_FILE.unlink(missing_ok=True)
+            await send_watchdog_alert(
+                bot,
+                f"機器人剛從意外中斷自動重啟完成。\n詳細資訊：`{crash_detail}`",
+            )
         if not getattr(bot, '_heartbeat_task', None) or bot._heartbeat_task.done():
             bot._heartbeat_task = bot.loop.create_task(supervisor_heartbeat())
         if _is_feature_enabled('homework'):
@@ -3049,8 +3109,8 @@ def main():
         if fname in ('status', 'list', ''):
             await ctx.send(f"目前功能狀態：\n{_feature_status_text()}")
             return
-        if fname not in ('broadcast', 'homework', 'ai', 'logging'):
-            await ctx.send('無效的功能名稱，請使用：`broadcast`、`homework`、`ai` 或 `logging`。')
+        if fname not in ('broadcast', 'homework', 'ai', 'logging', 'watchdog'):
+            await ctx.send('無效的功能名稱，請使用：`broadcast`、`homework`、`ai`、`logging` 或 `watchdog`。')
             return
         if fstate in ('status', ''):
             cur = '開啟 (ON)' if _is_feature_enabled(fname) else '關閉 (OFF)'
@@ -3073,6 +3133,7 @@ def main():
             app_commands.Choice(name='功課截圖 (homework)', value='homework'),
             app_commands.Choice(name='Gemini AI (ai)', value='ai'),
             app_commands.Choice(name='Discord 日誌 (logging)', value='logging'),
+            app_commands.Choice(name='異常主動告警 (watchdog)', value='watchdog'),
         ],
         state=[
             app_commands.Choice(name='查看狀態 (status)', value='status'),

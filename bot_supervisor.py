@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent
 BOT_SCRIPT = ROOT / "fudanbot" / "fudan_bot.py"
 STOP_FILE = ROOT / "fudanbot" / "bot_supervisor.stop"
 RESTART_FILE = ROOT / "fudanbot" / "bot_supervisor.restart"
+CRASH_FILE = ROOT / "fudanbot" / "bot_supervisor.crash"
 PID_FILE = ROOT / "fudanbot" / "bot_supervisor.pid"
 HEARTBEAT_FILE = ROOT / "fudanbot" / "bot_supervisor.heartbeat"
 SUPERVISOR_LOG_FILE = ROOT / "fudanbot" / "bot_supervisor.log"
@@ -90,6 +91,11 @@ def main() -> None:
                 "stdout": subprocess.DEVNULL,
                 "stderr": subprocess.DEVNULL,
             }
+            portable_browsers = ROOT / "runtime" / "playwright-browsers"
+            if portable_browsers.is_dir():
+                env = dict(os.environ)
+                env["PLAYWRIGHT_BROWSERS_PATH"] = str(portable_browsers)
+                popen_kwargs["env"] = env
             if _NO_WINDOW:
                 popen_kwargs["creationflags"] = _NO_WINDOW
             process = subprocess.Popen([bot_executable, str(BOT_SCRIPT)], **popen_kwargs)
@@ -140,6 +146,13 @@ def main() -> None:
                 f"Bot exited unexpectedly with code {exit_code} after {runtime:.1f}s; "
                 f"restarting in {restart_delay} seconds."
             )
+            try:
+                CRASH_FILE.write_text(
+                    f"exit_code={exit_code}, runtime={runtime:.1f}s, delay={restart_delay}s",
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
             time.sleep(restart_delay)
     finally:
         PID_FILE.unlink(missing_ok=True)

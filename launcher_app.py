@@ -69,6 +69,7 @@ STRINGS = {
         "f_hw": "功課截圖",
         "f_ai": "Gemini AI",
         "f_log": "Discord 日誌",
+        "f_wd": "異常告警",
         "none": "無",
         "upd_checking": "正在檢查 GitHub 更新...",
         "upd_latest_t": "已是最新版本",
@@ -115,6 +116,7 @@ STRINGS = {
         "f_hw": "Homework",
         "f_ai": "AI",
         "f_log": "Logging",
+        "f_wd": "Watchdog",
         "none": "None",
         "upd_checking": "Checking GitHub for updates...",
         "upd_latest_t": "Up to Date",
@@ -186,14 +188,19 @@ def start_supervisor() -> None:
         return
     STOP_FILE.unlink(missing_ok=True)
     exe = _get_runtime_python(windowless=True)
-    subprocess.Popen(
-        [exe, str(SUPERVISOR_SCRIPT)],
-        cwd=str(ROOT),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=_NO_WINDOW,
-    )
+    popen_kwargs: dict = {
+        "cwd": str(ROOT),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "creationflags": _NO_WINDOW,
+    }
+    portable_browsers = ROOT / "runtime" / "playwright-browsers"
+    if portable_browsers.is_dir():
+        env = dict(os.environ)
+        env["PLAYWRIGHT_BROWSERS_PATH"] = str(portable_browsers)
+        popen_kwargs["env"] = env
+    subprocess.Popen([exe, str(SUPERVISOR_SCRIPT)], **popen_kwargs)
 
 
 def stop_supervisor() -> None:
@@ -233,6 +240,7 @@ class SettingsDialog(tk.Toplevel):
             "ENABLE_HOMEWORK": tk.BooleanVar(value=bool(self.cfg.get("ENABLE_HOMEWORK", False))),
             "ENABLE_AI": tk.BooleanVar(value=bool(self.cfg.get("ENABLE_AI", False))),
             "ENABLE_DISCORD_LOGGING": tk.BooleanVar(value=bool(self.cfg.get("ENABLE_DISCORD_LOGGING", True))),
+            "ENABLE_WATCHDOG_ALERTS": tk.BooleanVar(value=bool(self.cfg.get("ENABLE_WATCHDOG_ALERTS", False))),
             "WEB_USERNAME": tk.StringVar(value=self.cfg.get("WEB_USERNAME", "")),
             "WEB_PASSWORD": tk.StringVar(value=self.cfg.get("WEB_PASSWORD", "")),
             "BROADCAST_PAGE": tk.StringVar(value=self.cfg.get("BROADCAST_PAGE", "")),
@@ -263,6 +271,7 @@ class SettingsDialog(tk.Toplevel):
             ("ENABLE_HOMEWORK", "啟用功課定時截圖" if lang == "zh_TW" else "Enable Homework Screenshots"),
             ("ENABLE_AI", "啟用 Gemini AI 助理" if lang == "zh_TW" else "Enable Gemini AI Assistant"),
             ("ENABLE_DISCORD_LOGGING", "啟用 Discord 日誌 (bot-log)" if lang == "zh_TW" else "Enable Discord bot-log"),
+            ("ENABLE_WATCHDOG_ALERTS", "啟用異常主動告警 (@通知管理員)" if lang == "zh_TW" else "Enable Watchdog Alerts"),
             ("HEADLESS", "使用無頭背景模式執行瀏覽器" if lang == "zh_TW" else "Run browser headless"),
         )
         for key, label in checks:
@@ -460,6 +469,8 @@ class LauncherApp:
             features.append(self._tr("f_ai"))
         if self.cfg.get("ENABLE_DISCORD_LOGGING"):
             features.append(self._tr("f_log"))
+        if self.cfg.get("ENABLE_WATCHDOG_ALERTS"):
+            features.append(self._tr("f_wd"))
         ver_info = read_version_info(ROOT)
         ver = ver_info.get("short_sha") or "unknown"
         self.var_info.set(
