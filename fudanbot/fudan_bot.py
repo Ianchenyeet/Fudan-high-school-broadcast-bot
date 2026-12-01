@@ -2580,27 +2580,31 @@ def main():
         ext = Path(attachment.filename or '').suffix.lower()
         return AI_IMAGE_EXT_TO_MIME.get(ext)
 
-    def _persist_feature_flags() -> None:
+    def _update_persisted_config(updates: dict) -> None:
         try:
             root_dir = Path(__file__).resolve().parent.parent
             if str(root_dir) not in sys.path:
                 sys.path.insert(0, str(root_dir))
-            from config_schema import CONFIG_FILENAME, load_config_file, save_config_json
+            from config_schema import CONFIG_FILENAME, load_config_file, normalize_config, save_config_json
 
             targets = [Path(__file__).with_name(CONFIG_FILENAME), root_dir / CONFIG_FILENAME]
             existing = next((p for p in targets if p.is_file()), None)
-            current = load_config_file(existing) if existing else {}
-            current.update({
-                'ENABLE_BROADCAST': bool(bot._features['broadcast']),
-                'ENABLE_HOMEWORK': bool(bot._features['homework']),
-                'ENABLE_AI': bool(bot._features['ai']),
-                'ENABLE_DISCORD_LOGGING': bool(bot._features['logging']),
-            })
+            current = load_config_file(existing) if existing else normalize_config({})
+            current.update(updates)
+            normalized = normalize_config(current)
             for target in targets:
                 if target.parent.is_dir():
-                    save_config_json(target, current)
+                    save_config_json(target, normalized)
         except Exception:
-            logger.exception("Failed to persist feature flags to config file")
+            logger.exception("Failed to persist config updates to disk")
+
+    def _persist_feature_flags() -> None:
+        _update_persisted_config({
+            'ENABLE_BROADCAST': bool(bot._features['broadcast']),
+            'ENABLE_HOMEWORK': bool(bot._features['homework']),
+            'ENABLE_AI': bool(bot._features['ai']),
+            'ENABLE_DISCORD_LOGGING': bool(bot._features['logging']),
+        })
 
     def _attach_discord_log_handler() -> None:
         if getattr(bot, '_discord_log_handler', None) is not None:
@@ -2808,6 +2812,230 @@ def main():
             await interaction.followup.send(f'自動更新失敗：{exc}', ephemeral=True)
             return
         await bot.close()
+
+
+    config_group = app_commands.Group(
+        name='config',
+        description='遠端檢視或修改機器人設定（僅限管理員）',
+    )
+
+    @config_group.command(name='view', description='查看目前的所有設定與頻道綁定（僅限管理員）')
+    async def config_view_app_command(interaction: discord.Interaction):
+        if not _is_config_admin(interaction.user):
+            await interaction.response.send_message('僅設定中的管理員可使用此指令。', ephemeral=True)
+            return
+
+        def _fmt_ch(ch_id: int, fallback_name: str = '') -> str:
+            if ch_id and int(ch_id) > 0:
+                return f"<#{int(ch_id)}> (`{int(ch_id)}`)"
+            return f"`未綁定`（名稱 fallback：`{fallback_name}`）" if fallback_name else "`未綁定`"
+
+        role_text = f"<@&{AI_ACCESS_ROLE_ID}> (`{AI_ACCESS_ROLE_ID}`)" if AI_ACCESS_ROLE_ID > 0 else "`未設定（僅管理員）`"
+        pwd_mask = '••••••••' if getattr(config, 'WEB_PASSWORD', '') else '（未設定）'
+        log_id = int(getattr(config, 'LOG_CHANNEL_ID', 0) or 0)
+        log_name = str(getattr(config, 'LOG_CHANNEL_NAME', 'bot-log') or 'bot-log')
+        msg = (
+            f"**⚙️ 目前機器人設定**\n"
+            f"• **檢查間隔 (`CHECK_INTERVAL`)：** `{config.CHECK_INTERVAL}` 秒\n"
+            f"• **無頭背景瀏覽器 (`HEADLESS`)：** `{config.HEADLESS}`\n"
+            f"• **廣播系統帳號 (`WEB_USERNAME`)：** `{config.WEB_USERNAME}`\n"
+            f"• **廣播系統密碼 (`WEB_PASSWORD`)：** `{pwd_mask}`\n"
+            f"• **廣播列表網址 (`BROADCAST_PAGE`)：** `{config.BROADCAST_PAGE}`\n"
+            f"• **AI 存取身分組 (`AI_ACCESS_ROLE_ID`)：** {role_text}\n\n"
+            f"**📌 已綁定頻道**\n"
+            f"• **廣播頻道 (`broadcast`)：** {_fmt_ch(TARGET_CHANNEL_ID, config.TARGET_CHANNEL_NAME)}\n"
+            f"• **功課頻道 (`homework`)：** {_fmt_ch(HOMEWORK_CHANNEL_ID, HOMEWORK_CHANNEL_NAME)}\n"
+            f"• **日誌頻道 (`log`)：** {_fmt_ch(log_id, log_name)}\n"
+            f"• **通知名單資料 (`user_references`)：** {_fmt_ch(USER_REFERENCES_CHANNEL_ID)}\n"
+            f"• **功課排程資料 (`homework_data`)：** {_fmt_ch(HOMEWORK_SETTINGS_CHANNEL_ID)}\n"
+            f"• **AI 金鑰頻道 (`ai_keys`)：** {_fmt_ch(AI_API_KEY_CHANNEL_ID)}"
+        )
+        await interaction.response.send_message(msg, ephemeral=True)
+
+    @config_group.command(name='set', description='遠端修改機器人參數（僅限管理員）')
+    @app_commands.describe(
+        check_interval='廣播檢查間隔（秒，最少 15 秒）',
+        headless='是否以無頭背景模式執行瀏覽器',
+        web_username='學校廣播系統登入帳號',
+        web_password='學校廣播系統登入密碼',
+        broadcast_page='學校廣播列表網址',
+        ai_role='允許使用 /ai 的身分組',
+        clear_ai_role='設為 True 可清除 AI 身分組限制',
+    )
+    async def config_set_app_command(
+        interaction: discord.Interaction,
+        check_interval: Optional[int] = None,
+        headless: Optional[bool] = None,
+        web_username: Optional[str] = None,
+        web_password: Optional[str] = None,
+        broadcast_page: Optional[str] = None,
+        ai_role: Optional[discord.Role] = None,
+        clear_ai_role: Optional[bool] = None,
+    ):
+        global AI_ACCESS_ROLE_ID
+        if not _is_config_admin(interaction.user):
+            await interaction.response.send_message('僅設定中的管理員可使用此指令。', ephemeral=True)
+            return
+
+        updates: dict = {}
+        summary: list[str] = []
+        need_monitor_restart = False
+
+        if check_interval is not None:
+            if check_interval < 15:
+                await interaction.response.send_message('檢查間隔最少為 15 秒。', ephemeral=True)
+                return
+            config.CHECK_INTERVAL = int(check_interval)
+            updates['CHECK_INTERVAL'] = int(check_interval)
+            summary.append(f"• `CHECK_INTERVAL` → `{check_interval}` 秒")
+
+        if headless is not None:
+            config.HEADLESS = bool(headless)
+            updates['HEADLESS'] = bool(headless)
+            summary.append(f"• `HEADLESS` → `{bool(headless)}`")
+            need_monitor_restart = True
+
+        if web_username is not None:
+            cleaned_user = web_username.strip()
+            config.WEB_USERNAME = cleaned_user
+            updates['WEB_USERNAME'] = cleaned_user
+            summary.append(f"• `WEB_USERNAME` → `{cleaned_user}`")
+            need_monitor_restart = True
+
+        if web_password is not None:
+            cleaned_pwd = web_password.strip()
+            config.WEB_PASSWORD = cleaned_pwd
+            updates['WEB_PASSWORD'] = cleaned_pwd
+            summary.append("• `WEB_PASSWORD` → `••••••••`（已更新）")
+            need_monitor_restart = True
+
+        if broadcast_page is not None:
+            cleaned_url = broadcast_page.strip()
+            if not (cleaned_url.startswith('http://') or cleaned_url.startswith('https://')):
+                await interaction.response.send_message('網址必須以 http:// 或 https:// 開頭。', ephemeral=True)
+                return
+            config.BROADCAST_PAGE = cleaned_url
+            updates['BROADCAST_PAGE'] = cleaned_url
+            summary.append(f"• `BROADCAST_PAGE` → `{cleaned_url}`")
+            need_monitor_restart = True
+
+        if clear_ai_role:
+            AI_ACCESS_ROLE_ID = 0
+            config.AI_ACCESS_ROLE_ID = 0
+            updates['AI_ACCESS_ROLE_ID'] = 0
+            summary.append("• `AI_ACCESS_ROLE_ID` → `0`（已清除）")
+        elif ai_role is not None:
+            AI_ACCESS_ROLE_ID = ai_role.id
+            config.AI_ACCESS_ROLE_ID = ai_role.id
+            updates['AI_ACCESS_ROLE_ID'] = ai_role.id
+            summary.append(f"• `AI_ACCESS_ROLE_ID` → <@&{ai_role.id}>")
+
+        if not updates:
+            await interaction.response.send_message('請至少指定一個要修改的設定項目。', ephemeral=True)
+            return
+
+        _update_persisted_config(updates)
+        logger.info("Remote config updated by %s: keys=%s", interaction.user, list(updates.keys()))
+
+        if need_monitor_restart and _is_feature_enabled('broadcast'):
+            task = getattr(bot, '_monitor_task', None)
+            if task is not None and not task.done():
+                task.cancel()
+            bot._monitor_task = bot.loop.create_task(monitor_loop(bot))
+            summary.append("• 已自動重啟廣播掃描器以立即套用新瀏覽器/帳號設定。")
+
+        await interaction.response.send_message(
+            "**✓ 已更新並儲存設定**\n" + '\n'.join(summary),
+            ephemeral=True,
+        )
+
+    bot.tree.add_command(config_group)
+
+
+    @bot.tree.command(name='bind', description='切換廣播、功課、日誌或資料頻道（僅限管理員）')
+    @app_commands.describe(
+        target='選擇要綁定的功能頻道類型',
+        channel='選擇新的文字頻道',
+    )
+    @app_commands.choices(
+        target=[
+            app_commands.Choice(name='校內廣播推播頻道 (broadcast)', value='broadcast'),
+            app_commands.Choice(name='功課截圖頻道 (homework)', value='homework'),
+            app_commands.Choice(name='機器人日誌頻道 (log)', value='log'),
+            app_commands.Choice(name='廣播通知名單資料頻道 (user_references)', value='user_references'),
+            app_commands.Choice(name='功課排程資料頻道 (homework_data)', value='homework_data'),
+            app_commands.Choice(name='AI API 金鑰頻道 (ai_keys)', value='ai_keys'),
+        ]
+    )
+    async def bind_channel_app_command(
+        interaction: discord.Interaction,
+        target: str,
+        channel: discord.TextChannel,
+    ):
+        global TARGET_CHANNEL_ID, HOMEWORK_CHANNEL_ID, HOMEWORK_CHANNEL_NAME
+        global USER_REFERENCES_CHANNEL_ID, HOMEWORK_SETTINGS_CHANNEL_ID, AI_API_KEY_CHANNEL_ID
+
+        if not _is_config_admin(interaction.user):
+            await interaction.response.send_message('僅設定中的管理員可使用此指令。', ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        updates: dict = {}
+        label = target
+
+        if target == 'broadcast':
+            TARGET_CHANNEL_ID = channel.id
+            config.TARGET_CHANNEL_ID = channel.id
+            config.TARGET_CHANNEL_NAME = channel.name
+            updates = {'TARGET_CHANNEL_ID': channel.id, 'TARGET_CHANNEL_NAME': channel.name}
+            label = '校內廣播推播頻道'
+        elif target == 'homework':
+            HOMEWORK_CHANNEL_ID = channel.id
+            HOMEWORK_CHANNEL_NAME = channel.name
+            config.HOMEWORK_CHANNEL_ID = channel.id
+            config.HOMEWORK_CHANNEL_NAME = channel.name
+            updates = {'HOMEWORK_CHANNEL_ID': channel.id, 'HOMEWORK_CHANNEL_NAME': channel.name}
+            label = '功課截圖頻道'
+        elif target == 'log':
+            config.LOG_CHANNEL_ID = channel.id
+            config.LOG_CHANNEL_NAME = channel.name
+            handler = getattr(bot, '_discord_log_handler', None)
+            if handler is not None:
+                handler.channel_id = channel.id
+                handler.channel_name = channel.name
+            updates = {'LOG_CHANNEL_ID': channel.id, 'LOG_CHANNEL_NAME': channel.name}
+            label = '機器人日誌頻道'
+        elif target == 'user_references':
+            USER_REFERENCES_CHANNEL_ID = channel.id
+            config.USER_REFERENCES_CHANNEL_ID = channel.id
+            bot._user_references_data_message = None
+            bot._user_references = None
+            await load_user_references(bot)
+            updates = {'USER_REFERENCES_CHANNEL_ID': channel.id}
+            label = '廣播通知名單資料頻道'
+        elif target == 'homework_data':
+            HOMEWORK_SETTINGS_CHANNEL_ID = channel.id
+            config.HOMEWORK_SETTINGS_CHANNEL_ID = channel.id
+            bot._homework_data_message = None
+            bot._homework_settings = None
+            await load_homework_settings(bot)
+            updates = {'HOMEWORK_SETTINGS_CHANNEL_ID': channel.id}
+            label = '功課排程資料頻道'
+        elif target == 'ai_keys':
+            AI_API_KEY_CHANNEL_ID = channel.id
+            config.AI_API_KEY_CHANNEL_ID = channel.id
+            bot._ai_api_keys_cache = None
+            bot._ai_api_keys_fetched_at = 0.0
+            bot._ai_key_cooldowns.clear()
+            updates = {'AI_API_KEY_CHANNEL_ID': channel.id}
+            label = 'AI API 金鑰頻道'
+
+        _update_persisted_config(updates)
+        logger.info("Channel '%s' rebound to #%s (%s) by %s", target, channel.name, channel.id, interaction.user)
+        await interaction.followup.send(
+            f"✓ 已將 **{label}** 切換並儲存為 <#{channel.id}> (`{channel.id}`)。",
+            ephemeral=True,
+        )
 
 
     @bot.command(name='feature')
