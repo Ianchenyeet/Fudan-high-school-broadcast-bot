@@ -349,6 +349,10 @@ def is_ai_quota_error(status: int, error: object) -> bool:
     )
 
 
+AI_TRANSIENT_HTTP_STATUSES = {500, 502, 503, 504}
+AI_TRANSIENT_RETRY_DELAYS = (2.0, 4.0, 8.0)
+
+
 async def request_ai_response(
     api_keys: list[str],
     prompt: str,
@@ -357,8 +361,10 @@ async def request_ai_response(
     cooldowns: dict[str, float] | None = None,
     image_bytes: bytes | None = None,
     image_mime_type: str | None = None,
+    model: str | None = None,
 ) -> str:
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{AI_MODEL}:generateContent"
+    selected_model = (model or '').strip() or AI_MODEL
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{selected_model}:generateContent"
     cooldown_map = cooldowns if cooldowns is not None else {}
     now = time.monotonic()
     ordered_keys = [k for k in api_keys if cooldown_map.get(k, 0.0) <= now]
@@ -379,66 +385,88 @@ async def request_ai_response(
         last_network_error: Exception | None = None
         total = len(ordered_keys)
         for key_index, api_key in enumerate(ordered_keys, start=1):
-            try:
-                async with http_session.post(
-                    url,
-                    headers={'x-goog-api-key': api_key},
-                    json={'contents': [{'parts': request_parts}]},
-                ) as response:
-                    try:
-                        payload = await response.json(content_type=None)
-                    except (aiohttp.ContentTypeError, ValueError) as error:
-                        raise RuntimeError(
-                            f"Gemini returned an unreadable response (HTTP {response.status})."
-                        ) from error
+            for retry_attempt in range(len(AI_TRANSIENT_RETRY_DELAYS) + 1):
+                try:
+                    async with http_session.post(
+                        url,
+                        headers={'x-goog-api-key': api_key},
+                        json={'contents': [{'parts': request_parts}]},
+                    ) as response:
+                        try:
+                            payload = await response.json(content_type=None)
+                        except (aiohttp.ContentTypeError, ValueError) as error:
+                            raise RuntimeError(
+                                f"Gemini returned an unreadable response (HTTP {response.status})."
+                            ) from error
 
-                    error = payload.get('error') if isinstance(payload, dict) else None
-                    if is_ai_quota_error(response.status, error):
-                        cooldown_map[api_key] = time.monotonic() + AI_KEY_COOLDOWN_SECONDS
-                        logger.warning(
-                            "Gemini API key %d/%d is out of quota; cooling down %ds and trying next key.",
-                            key_index,
-                            total,
-                            AI_KEY_COOLDOWN_SECONDS,
-                        )
-                        continue
-                    if response.status < 200 or response.status >= 300:
-                        detail = (
-                            str(error.get('message', ''))[:400]
-                            if isinstance(error, dict)
-                            else 'No error detail was returned.'
-                        )
-                        raise RuntimeError(
-                            f"Gemini returned HTTP {response.status}: {detail}"
-                        )
+                        error = payload.get('error') if isinstance(payload, dict) else None
+                        if is_ai_quota_error(response.status, error):
+                            cooldown_map[api_key] = time.monotonic() + AI_KEY_COOLDOWN_SECONDS
+                            logger.warning(
+                                "Gemini API key %d/%d is out of quota; cooling down %ds and trying next key.",
+                                key_index,
+                                total,
+                                AI_KEY_COOLDOWN_SECONDS,
+                            )
+                            break
+                        if response.status in AI_TRANSIENT_HTTP_STATUSES:
+                            detail = (
+                                str(error.get('message', ''))[:400]
+                                if isinstance(error, dict)
+                                else 'No error detail was returned.'
+                            )
+                            if retry_attempt < len(AI_TRANSIENT_RETRY_DELAYS):
+                                delay = AI_TRANSIENT_RETRY_DELAYS[retry_attempt]
+                                logger.warning(
+                                    "Gemini model '%s' returned transient HTTP %s (attempt %d/%d); retrying in %.1fs...",
+                                    selected_model,
+                                    response.status,
+                                    retry_attempt + 1,
+                                    len(AI_TRANSIENT_RETRY_DELAYS) + 1,
+                                    delay,
+                                )
+                                await asyncio.sleep(delay)
+                                continue
+                            raise RuntimeError(
+                                f"Gemini returned HTTP {response.status}: {detail}"
+                            )
+                        if response.status < 200 or response.status >= 300:
+                            detail = (
+                                str(error.get('message', ''))[:400]
+                                if isinstance(error, dict)
+                                else 'No error detail was returned.'
+                            )
+                            raise RuntimeError(
+                                f"Gemini returned HTTP {response.status}: {detail}"
+                            )
 
-                    if not isinstance(payload, dict):
-                        raise RuntimeError("Gemini returned an unexpected response format.")
-                    candidates = payload.get('candidates', [])
-                    if not candidates or not isinstance(candidates[0], dict):
-                        raise RuntimeError("Gemini returned no response candidates.")
-                    content = candidates[0].get('content')
-                    if not isinstance(content, dict):
-                        raise RuntimeError("Gemini returned no response content.")
-                    parts = content.get('parts', [])
-                    response_text = '\n'.join(
-                        part['text']
-                        for part in parts
-                        if isinstance(part, dict) and isinstance(part.get('text'), str)
-                    ).strip()
-                    if not response_text:
-                        raise RuntimeError("Gemini returned an empty response.")
-                    cooldown_map.pop(api_key, None)
-                    return response_text
-            except (aiohttp.ClientError, asyncio.TimeoutError) as err:
-                last_network_error = err
-                logger.warning(
-                    "Gemini request failed on key %d/%d (%s); trying next key.",
-                    key_index,
-                    total,
-                    type(err).__name__,
-                )
-                continue
+                        if not isinstance(payload, dict):
+                            raise RuntimeError("Gemini returned an unexpected response format.")
+                        candidates = payload.get('candidates', [])
+                        if not candidates or not isinstance(candidates[0], dict):
+                            raise RuntimeError("Gemini returned no response candidates.")
+                        content = candidates[0].get('content')
+                        if not isinstance(content, dict):
+                            raise RuntimeError("Gemini returned no response content.")
+                        parts = content.get('parts', [])
+                        response_text = '\n'.join(
+                            part['text']
+                            for part in parts
+                            if isinstance(part, dict) and isinstance(part.get('text'), str)
+                        ).strip()
+                        if not response_text:
+                            raise RuntimeError("Gemini returned an empty response.")
+                        cooldown_map.pop(api_key, None)
+                        return response_text
+                except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+                    last_network_error = err
+                    logger.warning(
+                        "Gemini request failed on key %d/%d (%s); trying next key.",
+                        key_index,
+                        total,
+                        type(err).__name__,
+                    )
+                    break
 
         if last_network_error is not None:
             raise RuntimeError(f"Gemini request failed due to network/timeout error: {last_network_error}") from last_network_error
@@ -3647,12 +3675,24 @@ def main():
     @app_commands.describe(
         task='要 AI 在電腦上執行的任務說明',
         max_steps='最大操作步數（1～25，預設 10）',
+        model='指定使用的 Gemini 模型（留空則使用設定預設模型）',
         private='設為 True 僅自己可見步驟截圖（預設公開在當前頻道）',
+    )
+    @app_commands.choices(
+        model=[
+            app_commands.Choice(name='預設模型 (config AI_MODEL)', value=''),
+            app_commands.Choice(name='gemini-3.5-flash-lite', value='gemini-3.5-flash-lite'),
+            app_commands.Choice(name='gemini-3.5-flash', value='gemini-3.5-flash'),
+            app_commands.Choice(name='gemini-2.5-flash', value='gemini-2.5-flash'),
+            app_commands.Choice(name='gemini-2.5-flash-lite', value='gemini-2.5-flash-lite'),
+            app_commands.Choice(name='gemini-2.5-pro', value='gemini-2.5-pro'),
+        ]
     )
     async def winai_app_command(
         interaction: discord.Interaction,
         task: str,
         max_steps: app_commands.Range[int, 1, 25] = 10,
+        model: str = '',
         private: bool = False,
     ):
         if not _is_config_admin(interaction.user):
@@ -3716,8 +3756,9 @@ def main():
             except Exception:
                 logger.warning("Failed to send /winai step %d update to Discord", step)
 
+        active_model = model.strip() or AI_MODEL
         await interaction.edit_original_response(
-            content=f"🧪 **[實驗性] 開始執行 AI 視窗控制任務**（最多 {max_steps} 步，可隨時輸入 `/stop` 中止）：\n> {cleaned_task}",
+            content=f"🧪 **[實驗性] 開始執行 AI 視窗控制任務**（模型：`{active_model}`，最多 {max_steps} 步，可隨時輸入 `/stop` 中止）：\n> {cleaned_task}",
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -3729,6 +3770,7 @@ def main():
                 session=getattr(bot, '_http_session', None),
                 cooldowns=getattr(bot, '_ai_key_cooldowns', None),
                 max_steps=int(max_steps),
+                model=active_model,
                 on_step=_on_winai_step,
             )
         )

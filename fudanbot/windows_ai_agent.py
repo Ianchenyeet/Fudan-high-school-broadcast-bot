@@ -401,6 +401,7 @@ async def run_window_ai_task(
     session,
     cooldowns: dict[str, float] | None,
     max_steps: int = 10,
+    model: str | None = None,
     on_step: Callable[[int, int, dict, str, bytes], Awaitable[None] | None] | None = None,
     capture_fn: Callable[[], tuple[bytes, int, int]] | None = None,
     execute_fn: Callable[[dict, int, int], str] | None = None,
@@ -425,6 +426,7 @@ async def run_window_ai_task(
                 if attempt == 0
                 else prompt + "\n\nIMPORTANT: Your previous output was not valid JSON. Output ONLY raw JSON."
             )
+            ai_kwargs = {"model": model} if model else {}
             raw_reply = await request_ai_fn(
                 api_keys,
                 cur_prompt,
@@ -432,6 +434,7 @@ async def run_window_ai_task(
                 cooldowns=cooldowns,
                 image_bytes=jpeg_bytes,
                 image_mime_type="image/jpeg",
+                **ai_kwargs,
             )
             try:
                 action = parse_action_json(raw_reply)
