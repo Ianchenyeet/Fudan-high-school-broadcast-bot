@@ -68,6 +68,7 @@ STRINGS = {
         "f_bc": "廣播監控",
         "f_hw": "功課截圖",
         "f_ai": "Gemini AI",
+        "f_winai": "AI 視窗控制(實驗)",
         "f_log": "Discord 日誌",
         "f_wd": "異常告警",
         "none": "無",
@@ -115,6 +116,7 @@ STRINGS = {
         "f_bc": "Broadcast",
         "f_hw": "Homework",
         "f_ai": "AI",
+        "f_winai": "AI Window Use (Exp)",
         "f_log": "Logging",
         "f_wd": "Watchdog",
         "none": "None",
@@ -239,6 +241,7 @@ class SettingsDialog(tk.Toplevel):
             "ENABLE_BROADCAST": tk.BooleanVar(value=bool(self.cfg.get("ENABLE_BROADCAST", True))),
             "ENABLE_HOMEWORK": tk.BooleanVar(value=bool(self.cfg.get("ENABLE_HOMEWORK", False))),
             "ENABLE_AI": tk.BooleanVar(value=bool(self.cfg.get("ENABLE_AI", False))),
+            "ENABLE_AI_WINDOW_USE": tk.BooleanVar(value=bool(self.cfg.get("ENABLE_AI_WINDOW_USE", False))),
             "ENABLE_DISCORD_LOGGING": tk.BooleanVar(value=bool(self.cfg.get("ENABLE_DISCORD_LOGGING", True))),
             "ENABLE_WATCHDOG_ALERTS": tk.BooleanVar(value=bool(self.cfg.get("ENABLE_WATCHDOG_ALERTS", False))),
             "WEB_USERNAME": tk.StringVar(value=self.cfg.get("WEB_USERNAME", "")),
@@ -270,6 +273,7 @@ class SettingsDialog(tk.Toplevel):
             ("ENABLE_BROADCAST", "啟用校內廣播監控" if lang == "zh_TW" else "Enable Broadcast Monitor"),
             ("ENABLE_HOMEWORK", "啟用功課定時截圖" if lang == "zh_TW" else "Enable Homework Screenshots"),
             ("ENABLE_AI", "啟用 Gemini AI 助理" if lang == "zh_TW" else "Enable Gemini AI Assistant"),
+            ("ENABLE_AI_WINDOW_USE", "啟用 AI 視窗控制 [實驗性 / 僅管理員]" if lang == "zh_TW" else "Enable AI Window Use [Experimental / Admin Only]"),
             ("ENABLE_DISCORD_LOGGING", "啟用 Discord 日誌 (bot-log)" if lang == "zh_TW" else "Enable Discord bot-log"),
             ("ENABLE_WATCHDOG_ALERTS", "啟用異常主動告警 (@通知管理員)" if lang == "zh_TW" else "Enable Watchdog Alerts"),
             ("HEADLESS", "使用無頭背景模式執行瀏覽器" if lang == "zh_TW" else "Run browser headless"),
@@ -467,6 +471,8 @@ class LauncherApp:
             features.append(self._tr("f_hw"))
         if self.cfg.get("ENABLE_AI"):
             features.append(self._tr("f_ai"))
+        if self.cfg.get("ENABLE_AI_WINDOW_USE"):
+            features.append(self._tr("f_winai"))
         if self.cfg.get("ENABLE_DISCORD_LOGGING"):
             features.append(self._tr("f_log"))
         if self.cfg.get("ENABLE_WATCHDOG_ALERTS"):

@@ -1,0 +1,473 @@
+"""Admin-only experimental Windows GUI automation agent powered by Gemini Vision."""
+from __future__ import annotations
+
+import asyncio
+import ctypes
+import ctypes.wintypes as wintypes
+import inspect
+import io
+import json
+import os
+import re
+import time
+from typing import Awaitable, Callable
+
+from PIL import Image, ImageDraw, ImageGrab
+
+
+_DPI_INITIALIZED = False
+
+_INPUT_MOUSE = 0
+_INPUT_KEYBOARD = 1
+
+_MOUSEEVENTF_MOVE = 0x0001
+_MOUSEEVENTF_LEFTDOWN = 0x0002
+_MOUSEEVENTF_LEFTUP = 0x0004
+_MOUSEEVENTF_RIGHTDOWN = 0x0008
+_MOUSEEVENTF_RIGHTUP = 0x0010
+_MOUSEEVENTF_WHEEL = 0x0800
+_MOUSEEVENTF_ABSOLUTE = 0x8000
+
+_KEYEVENTF_KEYUP = 0x0002
+_KEYEVENTF_UNICODE = 0x0004
+
+_ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", _ULONG_PTR),
+    ]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", _ULONG_PTR),
+    ]
+
+
+class _HARDWAREINPUT(ctypes.Structure):
+    _fields_ = [
+        ("uMsg", wintypes.DWORD),
+        ("wParamL", wintypes.WORD),
+        ("wParamH", wintypes.WORD),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [
+        ("mi", _MOUSEINPUT),
+        ("ki", _KEYBDINPUT),
+        ("hi", _HARDWAREINPUT),
+    ]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [
+        ("type", wintypes.DWORD),
+        ("u", _INPUT_UNION),
+    ]
+
+
+_VK_MAP: dict[str, int] = {
+    "backspace": 0x08,
+    "bksp": 0x08,
+    "tab": 0x09,
+    "enter": 0x0D,
+    "return": 0x0D,
+    "shift": 0x10,
+    "ctrl": 0x11,
+    "control": 0x11,
+    "alt": 0x12,
+    "pause": 0x13,
+    "capslock": 0x14,
+    "esc": 0x1B,
+    "escape": 0x1B,
+    "space": 0x20,
+    "pgup": 0x21,
+    "pageup": 0x21,
+    "pgdn": 0x22,
+    "pagedown": 0x22,
+    "end": 0x23,
+    "home": 0x24,
+    "left": 0x25,
+    "up": 0x26,
+    "right": 0x27,
+    "down": 0x28,
+    "printscreen": 0x2C,
+    "prtsc": 0x2C,
+    "insert": 0x2D,
+    "ins": 0x2D,
+    "delete": 0x2E,
+    "del": 0x2E,
+    "win": 0x5B,
+    "lwin": 0x5B,
+    "super": 0x5B,
+    "rwin": 0x5C,
+}
+for _i in range(1, 13):
+    _VK_MAP[f"f{_i}"] = 0x6F + _i
+for _ch in "abcdefghijklmnopqrstuvwxyz":
+    _VK_MAP[_ch] = ord(_ch.upper())
+for _d in "0123456789":
+    _VK_MAP[_d] = ord(_d)
+
+
+def _ensure_dpi_aware() -> None:
+    """Enable per-process DPI awareness so pixel and normalized coordinates align."""
+    global _DPI_INITIALIZED
+    if _DPI_INITIALIZED or os.name != "nt":
+        return
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+    _DPI_INITIALIZED = True
+
+
+def norm_to_screen(norm_x: int | float, norm_y: int | float, screen_w: int, screen_h: int) -> tuple[int, int]:
+    """Convert normalized (0..1000) coordinates to clamped screen pixels."""
+    nx = max(0.0, min(1000.0, float(norm_x)))
+    ny = max(0.0, min(1000.0, float(norm_y)))
+    w = max(1, int(screen_w))
+    h = max(1, int(screen_h))
+    px = min(w - 1, max(0, round((nx / 1000.0) * (w - 1))))
+    py = min(h - 1, max(0, round((ny / 1000.0) * (h - 1))))
+    return px, py
+
+
+def capture_screen_jpeg(max_width: int = 1280) -> tuple[bytes, int, int]:
+    """Capture the primary Windows desktop and return (jpeg_bytes, screen_w, screen_h)."""
+    if os.name != "nt":
+        raise RuntimeError("AI Window Use requires a Windows host OS.")
+    _ensure_dpi_aware()
+    img = ImageGrab.grab()
+    screen_w, screen_h = img.size
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    if max_width > 0 and screen_w > max_width:
+        scaled_h = max(1, round(screen_h * (max_width / screen_w)))
+        img = img.resize((max_width, scaled_h), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=82, optimize=True)
+    return buf.getvalue(), screen_w, screen_h
+
+
+def annotate_click(jpeg_bytes: bytes, norm_x: int | float, norm_y: int | float) -> bytes:
+    """Draw a high-visibility red target ring and crosshair on a JPEG screenshot."""
+    img = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
+    w, h = img.size
+    cx, cy = norm_to_screen(norm_x, norm_y, w, h)
+    draw = ImageDraw.Draw(img)
+    r_outer = max(10, round(min(w, h) * 0.022))
+    r_inner = max(4, r_outer // 3)
+    draw.ellipse((cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer), outline=(220, 38, 38), width=3)
+    draw.ellipse((cx - r_inner, cy - r_inner, cx + r_inner, cy + r_inner), fill=(220, 38, 38))
+    arm = r_outer + 6
+    draw.line((cx - arm, cy, cx + arm, cy), fill=(250, 204, 21), width=2)
+    draw.line((cx, cy - arm, cx, cy + arm), fill=(250, 204, 21), width=2)
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=84, optimize=True)
+    return out.getvalue()
+
+
+def parse_hotkey(keys: str) -> list[int]:
+    """Parse key names like 'ctrl+l' or 'alt+tab' into Win32 virtual-key codes."""
+    raw = str(keys or "").strip()
+    if not raw:
+        raise ValueError("Missing key name for 'key' action.")
+    parts = [p.strip().lower() for p in re.split(r"[+\s]+", raw) if p.strip()]
+    if not parts:
+        raise ValueError(f"Invalid key specification: {keys!r}")
+    vks: list[int] = []
+    for part in parts:
+        vk = _VK_MAP.get(part)
+        if vk is None:
+            raise ValueError(f"Unsupported key name: {part!r}")
+        vks.append(vk)
+    vk_set = set(vks)
+    if {0x11, 0x12, 0x2E}.issubset(vk_set):
+        raise ValueError("Blocked dangerous hotkey: ctrl+alt+del")
+    return vks
+
+
+def _send_inputs(items: list[_INPUT]) -> None:
+    if not items:
+        return
+    arr = (_INPUT * len(items))(*items)
+    sent = ctypes.windll.user32.SendInput(len(items), arr, ctypes.sizeof(_INPUT))
+    if sent != len(items):
+        raise OSError(f"Win32 SendInput sent {sent}/{len(items)} events.")
+
+
+def _move_cursor_abs(px: int, py: int, screen_w: int, screen_h: int) -> None:
+    ctypes.windll.user32.SetCursorPos(int(px), int(py))
+    abs_x = int((px * 65535) / max(1, screen_w - 1))
+    abs_y = int((py * 65535) / max(1, screen_h - 1))
+    ev = _INPUT(
+        type=_INPUT_MOUSE,
+        u=_INPUT_UNION(mi=_MOUSEINPUT(dx=abs_x, dy=abs_y, mouseData=0, dwFlags=_MOUSEEVENTF_MOVE | _MOUSEEVENTF_ABSOLUTE)),
+    )
+    _send_inputs([ev])
+
+
+def _mouse_flags(button: str) -> tuple[int, int]:
+    btn = str(button or "left").strip().lower()
+    if btn == "right":
+        return _MOUSEEVENTF_RIGHTDOWN, _MOUSEEVENTF_RIGHTUP
+    return _MOUSEEVENTF_LEFTDOWN, _MOUSEEVENTF_LEFTUP
+
+
+def _type_unicode_text(text: str) -> None:
+    events: list[_INPUT] = []
+    for ch in text:
+        if ch == "\r":
+            continue
+        if ch == "\n":
+            vk_enter = _VK_MAP["enter"]
+            events.append(_INPUT(type=_INPUT_KEYBOARD, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk_enter, dwFlags=0))))
+            events.append(
+                _INPUT(type=_INPUT_KEYBOARD, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk_enter, dwFlags=_KEYEVENTF_KEYUP)))
+            )
+            continue
+        for code_unit in _utf16_units(ch):
+            events.append(
+                _INPUT(type=_INPUT_KEYBOARD, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0, wScan=code_unit, dwFlags=_KEYEVENTF_UNICODE)))
+            )
+            events.append(
+                _INPUT(
+                    type=_INPUT_KEYBOARD,
+                    u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0, wScan=code_unit, dwFlags=_KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP)),
+                )
+            )
+    _send_inputs(events)
+
+
+def _utf16_units(ch: str) -> list[int]:
+    raw = ch.encode("utf-16-le")
+    return [int.from_bytes(raw[i : i + 2], "little") for i in range(0, len(raw), 2)]
+
+
+def execute_action(action: dict, screen_w: int, screen_h: int) -> str:
+    """Execute a single parsed GUI action on Windows and return a short summary."""
+    if os.name != "nt":
+        raise RuntimeError("AI Window Use can only execute actions on Windows.")
+    _ensure_dpi_aware()
+    kind = str(action.get("action", "")).strip().lower()
+
+    if kind == "click":
+        px, py = norm_to_screen(action.get("x", 500), action.get("y", 500), screen_w, screen_h)
+        button = str(action.get("button", "left")).strip().lower()
+        double = bool(action.get("double", False))
+        down_f, up_f = _mouse_flags(button)
+        _move_cursor_abs(px, py, screen_w, screen_h)
+        clicks = 2 if double else 1
+        events = []
+        for _ in range(clicks):
+            events.append(_INPUT(type=_INPUT_MOUSE, u=_INPUT_UNION(mi=_MOUSEINPUT(dwFlags=down_f))))
+            events.append(_INPUT(type=_INPUT_MOUSE, u=_INPUT_UNION(mi=_MOUSEINPUT(dwFlags=up_f))))
+        _send_inputs(events)
+        return f"{'double-' if double else ''}{button} click at ({px}, {py})"
+
+    if kind == "move":
+        px, py = norm_to_screen(action.get("x", 500), action.get("y", 500), screen_w, screen_h)
+        _move_cursor_abs(px, py, screen_w, screen_h)
+        return f"move cursor to ({px}, {py})"
+
+    if kind == "drag":
+        sx, sy = norm_to_screen(action.get("x", 500), action.get("y", 500), screen_w, screen_h)
+        tx, ty = norm_to_screen(action.get("to_x", 500), action.get("to_y", 500), screen_w, screen_h)
+        _move_cursor_abs(sx, sy, screen_w, screen_h)
+        _send_inputs([_INPUT(type=_INPUT_MOUSE, u=_INPUT_UNION(mi=_MOUSEINPUT(dwFlags=_MOUSEEVENTF_LEFTDOWN)))])
+        steps = 8
+        for i in range(1, steps + 1):
+            ix = round(sx + (tx - sx) * (i / steps))
+            iy = round(sy + (ty - sy) * (i / steps))
+            _move_cursor_abs(ix, iy, screen_w, screen_h)
+            time.sleep(0.02)
+        _send_inputs([_INPUT(type=_INPUT_MOUSE, u=_INPUT_UNION(mi=_MOUSEINPUT(dwFlags=_MOUSEEVENTF_LEFTUP)))])
+        return f"drag ({sx}, {sy}) -> ({tx}, {ty})"
+
+    if kind == "type":
+        text = str(action.get("text", ""))
+        if not text:
+            raise ValueError("Missing non-empty 'text' for 'type' action.")
+        _type_unicode_text(text)
+        preview = text if len(text) <= 40 else text[:37] + "..."
+        return f"type {preview!r}"
+
+    if kind == "key":
+        keys = str(action.get("keys", ""))
+        vks = parse_hotkey(keys)
+        events = [_INPUT(type=_INPUT_KEYBOARD, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk, dwFlags=0))) for vk in vks]
+        events.extend(
+            _INPUT(type=_INPUT_KEYBOARD, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk, dwFlags=_KEYEVENTF_KEYUP)))
+            for vk in reversed(vks)
+        )
+        _send_inputs(events)
+        return f"press {keys!r}"
+
+    if kind == "scroll":
+        px, py = norm_to_screen(action.get("x", 500), action.get("y", 500), screen_w, screen_h)
+        delta = int(action.get("delta", -3))
+        wheel_units = max(-10, min(10, delta)) * 120
+        _move_cursor_abs(px, py, screen_w, screen_h)
+        _send_inputs(
+            [_INPUT(type=_INPUT_MOUSE, u=_INPUT_UNION(mi=_MOUSEINPUT(mouseData=wheel_units & 0xFFFFFFFF, dwFlags=_MOUSEEVENTF_WHEEL)))]
+        )
+        return f"scroll delta={delta} at ({px}, {py})"
+
+    if kind == "wait":
+        secs = max(0.2, min(5.0, float(action.get("seconds", 1.0))))
+        time.sleep(secs)
+        return f"wait {secs:.1f}s"
+
+    raise ValueError(f"Unsupported window action: {kind!r}")
+
+
+def parse_action_json(raw_text: str) -> dict:
+    """Extract and validate a JSON action dict from Gemini's response."""
+    text = str(raw_text or "").strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL | re.IGNORECASE)
+    if fence:
+        text = fence.group(1).strip()
+    else:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            text = text[start : end + 1]
+    data = json.loads(text)
+    if not isinstance(data, dict) or not str(data.get("action", "")).strip():
+        raise ValueError("Model JSON must be an object containing a non-empty 'action' field.")
+    data["action"] = str(data["action"]).strip().lower()
+    return data
+
+
+def build_step_prompt(
+    task: str,
+    step: int,
+    max_steps: int,
+    history: list[str],
+    screen_w: int,
+    screen_h: int,
+) -> str:
+    """Build the vision-action prompt for Gemini."""
+    hist_text = "\n".join(f"  {idx}. {item}" for idx, item in enumerate(history[-8:], start=max(1, len(history) - 7)))
+    if not hist_text:
+        hist_text = "  (none yet — this is step 1)"
+    return (
+        "You are an automated Windows desktop operator helping the server administrator.\n"
+        f"Goal: {task}\n"
+        f"Step: {step}/{max_steps} | Screen resolution: {screen_w}x{screen_h}\n"
+        f"Previous steps:\n{hist_text}\n\n"
+        "Look carefully at the attached current desktop screenshot.\n"
+        "Use NORMALIZED coordinates from 0 to 1000 for x (left=0, right=1000) and y (top=0, bottom=1000).\n"
+        "Reply with ONLY a single valid JSON object (no markdown prose outside JSON) using ONE of these shapes:\n"
+        '1. {"thought": "short reason", "action": "click", "x": 500, "y": 500, "button": "left", "double": false}\n'
+        '2. {"thought": "short reason", "action": "move", "x": 500, "y": 500}\n'
+        '3. {"thought": "short reason", "action": "drag", "x": 200, "y": 200, "to_x": 600, "to_y": 200}\n'
+        '4. {"thought": "short reason", "action": "type", "text": "text to type"}\n'
+        '5. {"thought": "short reason", "action": "key", "keys": "ctrl+l"}\n'
+        '6. {"thought": "short reason", "action": "scroll", "x": 500, "y": 500, "delta": -3}\n'
+        '7. {"thought": "short reason", "action": "wait", "seconds": 1.5}\n'
+        '8. {"thought": "short reason", "action": "done", "summary": "what was accomplished"}\n'
+        '9. {"thought": "short reason", "action": "fail", "reason": "why it cannot be completed"}\n\n'
+        "Rules:\n"
+        "- Only return 'done' when the goal is visibly complete on screen.\n"
+        "- To focus a window or text box before typing, click it first (or press hotkeys like win, alt+tab).\n"
+        "- Never attempt destructive OS actions (formatting drives, deleting system files, or shutting down)."
+    )
+
+
+async def _maybe_await(res) -> None:
+    if inspect.isawaitable(res):
+        await res
+
+
+async def run_window_ai_task(
+    task: str,
+    *,
+    request_ai_fn: Callable[..., Awaitable[str]],
+    api_keys: list[str],
+    session,
+    cooldowns: dict[str, float] | None,
+    max_steps: int = 10,
+    on_step: Callable[[int, int, dict, str, bytes], Awaitable[None] | None] | None = None,
+    capture_fn: Callable[[], tuple[bytes, int, int]] | None = None,
+    execute_fn: Callable[[dict, int, int], str] | None = None,
+    settle_seconds: float = 0.6,
+) -> tuple[bool, str, bytes | None]:
+    """Run the iterative Gemini Vision -> Windows GUI action loop."""
+    cap = capture_fn or capture_screen_jpeg
+    exec_fn = execute_fn or execute_action
+    history: list[str] = []
+    last_shot: bytes | None = None
+
+    for step in range(1, max(1, int(max_steps)) + 1):
+        jpeg_bytes, screen_w, screen_h = await asyncio.to_thread(cap)
+        last_shot = jpeg_bytes
+        prompt = build_step_prompt(task, step, max_steps, history, screen_w, screen_h)
+
+        action: dict | None = None
+        last_parse_err: Exception | None = None
+        for attempt in range(2):
+            cur_prompt = (
+                prompt
+                if attempt == 0
+                else prompt + "\n\nIMPORTANT: Your previous output was not valid JSON. Output ONLY raw JSON."
+            )
+            raw_reply = await request_ai_fn(
+                api_keys,
+                cur_prompt,
+                session=session,
+                cooldowns=cooldowns,
+                image_bytes=jpeg_bytes,
+                image_mime_type="image/jpeg",
+            )
+            try:
+                action = parse_action_json(raw_reply)
+                break
+            except Exception as exc:
+                last_parse_err = exc
+        if action is None:
+            return False, f"Step {step}: failed to parse Gemini JSON action ({last_parse_err}).", last_shot
+
+        kind = action["action"]
+        if kind == "done":
+            summary = str(action.get("summary") or action.get("thought") or "Task completed.")
+            return True, summary, last_shot
+        if kind == "fail":
+            reason = str(action.get("reason") or action.get("thought") or "Task could not be completed.")
+            return False, reason, last_shot
+
+        preview = jpeg_bytes
+        if kind in ("click", "move", "drag", "scroll") and "x" in action and "y" in action:
+            try:
+                preview = await asyncio.to_thread(annotate_click, jpeg_bytes, action["x"], action["y"])
+            except Exception:
+                preview = jpeg_bytes
+
+        desc = await asyncio.to_thread(exec_fn, action, screen_w, screen_h)
+        thought = str(action.get("thought", "")).strip()
+        history.append(f"{desc}" + (f" ({thought})" if thought else ""))
+
+        if on_step is not None:
+            await _maybe_await(on_step(step, max_steps, action, desc, preview))
+
+        if settle_seconds > 0:
+            await asyncio.sleep(settle_seconds)
+
+    try:
+        last_shot, _, _ = await asyncio.to_thread(cap)
+    except Exception:
+        pass
+    return False, f"Reached maximum step limit ({max_steps}) without completing.", last_shot

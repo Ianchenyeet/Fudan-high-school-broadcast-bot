@@ -300,6 +300,7 @@ def setup_channels(
             config.get("ENABLE_BROADCAST", True),
             config.get("ENABLE_HOMEWORK", False),
             config.get("ENABLE_AI", False),
+            config.get("ENABLE_AI_WINDOW_USE", False),
         ]
     )
     if need_private:
@@ -364,7 +365,7 @@ def setup_channels(
             result["HOMEWORK_SETTINGS_CHANNEL_ID"] = int(ch["id"])
             result["summary"].append(("Private Homework Data", "#homework-schedule-data", ch["id"], created))
 
-        if config.get("ENABLE_AI", False):
+        if config.get("ENABLE_AI", False) or config.get("ENABLE_AI_WINDOW_USE", False):
             ch, created = _ensure_channel(
                 token,
                 priv_gid,

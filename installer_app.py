@@ -122,6 +122,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "p2_feat_bc": "校內廣播自動監控與 /broadcast 查詢（會下載 Chromium 瀏覽器）",
         "p2_feat_hw": "功課定時螢幕截圖（選用：/hsched、/hnow、/htoday 等）",
         "p2_feat_ai": "Gemini AI 問答助理（選用：/ai、/stop）",
+        "p2_feat_winai": "AI 視窗控制（實驗性 / 僅限擁有者管理員：/winai、/stop）",
         "p2_feat_log": "Discord 執行日誌轉傳（bot-log 頻道）",
         "p2_feat_watchdog": "異常主動告警（選用：登入連續失敗或異常重啟時 @ 通知管理員）",
         "p2_portal_box": "學校廣播系統登入設定",
@@ -349,6 +350,13 @@ STRINGS: dict[str, dict[str, str]] = {
             "選用功能：讓同學在允許的頻道使用 /ai 向 Google Gemini 提問。\n"
             "勾選後下方會展開「Gemini AI 進階設定」，需至少準備一組免費的 Google AI Studio API Key 才能實際回覆問題。"
         ),
+        "tip_feat_winai_title": "AI 視窗控制（實驗性 / 僅限管理員）",
+        "tip_feat_winai_body": (
+            "實驗性功能（預設關閉，僅設定中的擁有者/管理員可用）：透過 /winai <任務> 讓 Gemini 觀看 Windows 桌面截圖並自動操作滑鼠與鍵盤。\n\n"
+            "• 每個操作步驟都會即時回傳標註紅圈的截圖至 Discord。\n"
+            "• 執行中隨時可輸入 /stop 立即中止。\n"
+            "• 需使用下方「Gemini AI 進階設定」的 API Key（即使未開啟公開 /ai 聊天也能獨立使用）。"
+        ),
         "tip_feat_log_title": "Discord 執行日誌轉傳",
         "tip_feat_log_body": (
             "建議開啟：機器人會將重要的登入狀態、檢查紀錄與錯誤訊息同步傳送到僅限擁有者可見的 #bot-log 頻道，"
@@ -489,6 +497,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "p2_feat_bc": "School Broadcast Monitor & /broadcast commands (downloads Chromium)",
         "p2_feat_hw": "Scheduled Homework Screenshots (optional: /hsched, /hnow, /htoday, etc.)",
         "p2_feat_ai": "Gemini AI Assistant (optional: /ai, /stop)",
+        "p2_feat_winai": "AI Window Use [Experimental / Owner Admin only: /winai, /stop]",
         "p2_feat_log": "Discord Runtime Logging (bot-log channel)",
         "p2_feat_watchdog": "Watchdog Health Alerts (optional: @ping admin on repeated login failures or crash restarts)",
         "p2_portal_box": "School Broadcast Portal Settings",
@@ -705,6 +714,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "tip_feat_ai_body": (
             "Optional feature: enables /ai and /stop powered by Google Gemini. Turning this on reveals the Gemini AI Options section below."
         ),
+        "tip_feat_winai_title": "AI Window Use (Experimental / Admin Only)",
+        "tip_feat_winai_body": (
+            "Experimental admin-only feature (OFF by default): use /winai <task> to let Gemini Vision view the Windows desktop and control mouse/keyboard steps automatically.\n\n"
+            "• Posts live step-by-step screenshots with click markers to Discord.\n"
+            "• Can be cancelled immediately anytime using /stop.\n"
+            "• Uses Gemini API keys from #ai-api-keys (works even if public /ai chat is disabled)."
+        ),
         "tip_feat_log_title": "Discord Runtime Logging",
         "tip_feat_log_body": (
             "Recommended: forwards bot startup, broadcast checks, and error logs to your private #bot-log channel so you can monitor health from Discord."
@@ -822,6 +838,7 @@ class FudanBotInstallerApp:
         self.var_enable_broadcast = tk.BooleanVar(value=True)
         self.var_enable_homework = tk.BooleanVar(value=False)
         self.var_enable_ai = tk.BooleanVar(value=False)
+        self.var_enable_winai = tk.BooleanVar(value=False)
         self.var_enable_logging = tk.BooleanVar(value=True)
         self.var_enable_watchdog = tk.BooleanVar(value=False)
 
@@ -1200,6 +1217,17 @@ class FudanBotInstallerApp:
         )
         self.chk_feat_ai.pack(side="left")
         self._make_tip_btn(r_ai, "feat_ai").pack(side="left", padx=(6, 0))
+
+        r_winai = ttk.Frame(self.box_p2_feat, style="Card.TFrame")
+        r_winai.pack(fill="x", pady=2)
+        self.chk_feat_winai = ttk.Checkbutton(
+            r_winai,
+            text="",
+            variable=self.var_enable_winai,
+            command=self._on_ai_toggle,
+        )
+        self.chk_feat_winai.pack(side="left")
+        self._make_tip_btn(r_winai, "feat_winai").pack(side="left", padx=(6, 0))
 
         r_log = ttk.Frame(self.box_p2_feat, style="Card.TFrame")
         r_log.pack(fill="x", pady=2)
@@ -1795,6 +1823,7 @@ class FudanBotInstallerApp:
         self.chk_feat_bc.configure(text=self._tr("p2_feat_bc"))
         self.chk_feat_hw.configure(text=self._tr("p2_feat_hw"))
         self.chk_feat_ai.configure(text=self._tr("p2_feat_ai"))
+        self.chk_feat_winai.configure(text=self._tr("p2_feat_winai"))
         self.chk_feat_log.configure(text=self._tr("p2_feat_log"))
         self.chk_feat_watchdog.configure(text=self._tr("p2_feat_watchdog"))
 
@@ -1868,7 +1897,7 @@ class FudanBotInstallerApp:
         self._update_channel_preview()
 
     def _on_ai_toggle(self) -> None:
-        if self.var_enable_ai.get():
+        if self.var_enable_ai.get() or self.var_enable_winai.get():
             self.ai_box.pack(fill="x", pady=(0, 8))
         else:
             self.ai_box.pack_forget()
@@ -1886,7 +1915,7 @@ class FudanBotInstallerApp:
             items.append("#homework-schedule-data (私密)")
         if self.var_enable_logging.get():
             items.append(f"#{self.var_log_ch_name.get().strip() or 'bot-log'} (私密)")
-        if self.var_enable_ai.get():
+        if self.var_enable_ai.get() or self.var_enable_winai.get():
             items.append("#ai-api-keys (私密)")
         joined = "、".join(items) if self.lang == "zh_TW" else ", ".join(items)
         self.lbl_ch_preview.configure(text=f"{self._tr('p3_preview_lbl')} {joined}")
@@ -1933,6 +1962,7 @@ class FudanBotInstallerApp:
         self.var_enable_broadcast.set(bool(c.get("ENABLE_BROADCAST", True)))
         self.var_enable_homework.set(bool(c.get("ENABLE_HOMEWORK", False)))
         self.var_enable_ai.set(bool(c.get("ENABLE_AI", False)))
+        self.var_enable_winai.set(bool(c.get("ENABLE_AI_WINDOW_USE", False)))
         self.var_enable_logging.set(bool(c.get("ENABLE_DISCORD_LOGGING", True)))
         self.var_enable_watchdog.set(bool(c.get("ENABLE_WATCHDOG_ALERTS", False)))
         self.var_portable_mode.set(bool(c.get("PORTABLE_MODE", False)))
@@ -1980,6 +2010,7 @@ class FudanBotInstallerApp:
                 "ENABLE_BROADCAST": self.var_enable_broadcast.get(),
                 "ENABLE_HOMEWORK": self.var_enable_homework.get(),
                 "ENABLE_AI": self.var_enable_ai.get(),
+                "ENABLE_AI_WINDOW_USE": self.var_enable_winai.get(),
                 "ENABLE_DISCORD_LOGGING": self.var_enable_logging.get(),
                 "ENABLE_WATCHDOG_ALERTS": self.var_enable_watchdog.get(),
                 "PORTABLE_MODE": self.var_portable_mode.get(),
@@ -2095,6 +2126,7 @@ class FudanBotInstallerApp:
                 self.var_enable_broadcast.get(),
                 self.var_enable_homework.get(),
                 self.var_enable_ai.get(),
+                self.var_enable_winai.get(),
             ]
         ):
             messagebox.showwarning(self._tr("err_import"), self._tr("err_feat"))
@@ -2207,7 +2239,11 @@ class FudanBotInstallerApp:
 
         self.btn_run_channel_setup.configure(state="disabled")
         self.btn_next.configure(state="disabled")
-        gemini_keys = self._get_gemini_keys_input() if cfg.get("ENABLE_AI") else []
+        gemini_keys = (
+            self._get_gemini_keys_input()
+            if (cfg.get("ENABLE_AI") or cfg.get("ENABLE_AI_WINDOW_USE"))
+            else []
+        )
 
         def log_cb(msg: str) -> None:
             self.root.after(0, lambda m=msg: self._append_text(self.txt_discord_log, m))

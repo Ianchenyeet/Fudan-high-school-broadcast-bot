@@ -59,6 +59,7 @@ SEEN_CONFIRMED_FILE = Path(__file__).with_name('seen_confirmed.json')
 ENABLE_BROADCAST = bool(getattr(config, 'ENABLE_BROADCAST', True))
 ENABLE_HOMEWORK = bool(getattr(config, 'ENABLE_HOMEWORK', False))
 ENABLE_AI = bool(getattr(config, 'ENABLE_AI', False))
+ENABLE_AI_WINDOW_USE = bool(getattr(config, 'ENABLE_AI_WINDOW_USE', False))
 ENABLE_DISCORD_LOGGING = bool(getattr(config, 'ENABLE_DISCORD_LOGGING', True))
 ENABLE_WATCHDOG_ALERTS = bool(getattr(config, 'ENABLE_WATCHDOG_ALERTS', False))
 
@@ -2526,6 +2527,8 @@ def main():
 
     bot = ApplicationBot(command_prefix=config.BOT_PREFIX, intents=intents)
     active_ai_requests: dict[int, asyncio.Task] = {}
+    bot._active_winai_task = None
+    bot._active_winai_user_id = None
     bot._started_at = time.monotonic()
     bot._started_wall = datetime.now()
     bot._last_broadcast_check = None
@@ -2534,6 +2537,7 @@ def main():
         'broadcast': ENABLE_BROADCAST,
         'homework': ENABLE_HOMEWORK,
         'ai': ENABLE_AI,
+        'window_ai': ENABLE_AI_WINDOW_USE,
         'logging': ENABLE_DISCORD_LOGGING,
         'watchdog': ENABLE_WATCHDOG_ALERTS,
     }
@@ -2552,6 +2556,7 @@ def main():
             'broadcast': '廣播監控 (broadcast)',
             'homework': '功課截圖 (homework)',
             'ai': 'Gemini AI (ai)',
+            'window_ai': 'AI 視窗控制 [實驗性/管理員] (window_ai)',
             'logging': 'Discord 日誌 (logging)',
             'watchdog': '異常告警 (watchdog)',
         }
@@ -2652,6 +2657,7 @@ def main():
             'ENABLE_BROADCAST': bool(bot._features['broadcast']),
             'ENABLE_HOMEWORK': bool(bot._features['homework']),
             'ENABLE_AI': bool(bot._features['ai']),
+            'ENABLE_AI_WINDOW_USE': bool(bot._features['window_ai']),
             'ENABLE_DISCORD_LOGGING': bool(bot._features['logging']),
             'ENABLE_WATCHDOG_ALERTS': bool(bot._features['watchdog']),
         })
@@ -2698,6 +2704,13 @@ def main():
                     if task is not None and not task.done():
                         task.cancel()
                     active_ai_requests.pop(uid, None)
+        elif feature_name == 'window_ai':
+            if not enabled:
+                winai_task = getattr(bot, '_active_winai_task', None)
+                if winai_task is not None and not winai_task.done():
+                    winai_task.cancel()
+                bot._active_winai_task = None
+                bot._active_winai_user_id = None
         elif feature_name == 'logging':
             if enabled:
                 _attach_discord_log_handler()
@@ -3109,8 +3122,8 @@ def main():
         if fname in ('status', 'list', ''):
             await ctx.send(f"目前功能狀態：\n{_feature_status_text()}")
             return
-        if fname not in ('broadcast', 'homework', 'ai', 'logging', 'watchdog'):
-            await ctx.send('無效的功能名稱，請使用：`broadcast`、`homework`、`ai`、`logging` 或 `watchdog`。')
+        if fname not in ('broadcast', 'homework', 'ai', 'window_ai', 'logging', 'watchdog'):
+            await ctx.send('無效的功能名稱，請使用：`broadcast`、`homework`、`ai`、`window_ai`、`logging` 或 `watchdog`。')
             return
         if fstate in ('status', ''):
             cur = '開啟 (ON)' if _is_feature_enabled(fname) else '關閉 (OFF)'
@@ -3132,6 +3145,7 @@ def main():
             app_commands.Choice(name='校內廣播 (broadcast)', value='broadcast'),
             app_commands.Choice(name='功課截圖 (homework)', value='homework'),
             app_commands.Choice(name='Gemini AI (ai)', value='ai'),
+            app_commands.Choice(name='AI 視窗控制 [實驗性/管理員] (window_ai)', value='window_ai'),
             app_commands.Choice(name='Discord 日誌 (logging)', value='logging'),
             app_commands.Choice(name='異常主動告警 (watchdog)', value='watchdog'),
         ],
@@ -3629,8 +3643,148 @@ def main():
                 active_ai_requests.pop(interaction.user.id, None)
 
 
+    @bot.tree.command(name='winai', description='[實驗性/僅限管理員] 讓 AI 觀看桌面並操作 Windows 視窗')
+    @app_commands.describe(
+        task='要 AI 在電腦上執行的任務說明',
+        max_steps='最大操作步數（1～25，預設 10）',
+        private='設為 True 僅自己可見步驟截圖（預設公開在當前頻道）',
+    )
+    async def winai_app_command(
+        interaction: discord.Interaction,
+        task: str,
+        max_steps: app_commands.Range[int, 1, 25] = 10,
+        private: bool = False,
+    ):
+        if not _is_config_admin(interaction.user):
+            await interaction.response.send_message('僅設定中的管理員可使用 `/winai`。', ephemeral=True)
+            return
+        if not _is_feature_enabled('window_ai'):
+            await interaction.response.send_message(
+                '「AI 視窗控制 (window_ai)」實驗性功能尚未開啟。\n'
+                '請管理員先使用 `/feature window_ai on` 或在 FudanBot 控制台設定中啟用。',
+                ephemeral=True,
+            )
+            return
+        existing = getattr(bot, '_active_winai_task', None)
+        if existing is not None and not existing.done():
+            await interaction.response.send_message(
+                '目前已經有正在執行的 AI 視窗控制任務，請先等待完成或輸入 `/stop` 中止。',
+                ephemeral=True,
+            )
+            return
+        if os.name != 'nt':
+            await interaction.response.send_message('`/winai` 僅支援在 Windows 主機上執行。', ephemeral=True)
+            return
+
+        cleaned_task = task.strip()
+        if not cleaned_task:
+            await interaction.response.send_message('請提供要執行的任務說明。', ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=private)
+        try:
+            api_keys = await read_ai_api_keys(bot)
+        except Exception as exc:
+            await interaction.followup.send(
+                f'讀取 Gemini API 金鑰失敗（請檢查 `#ai-api-keys` 頻道設定）：{exc}',
+                ephemeral=private,
+            )
+            return
+
+        if not api_keys:
+            await interaction.followup.send(
+                '尚未設定 Gemini API 金鑰，請先於 `#ai-api-keys` 頻道張貼 API Key。',
+                ephemeral=private,
+            )
+            return
+
+        windows_ai_agent = importlib.import_module('windows_ai_agent')
+
+        async def _on_winai_step(step: int, total: int, action: dict, desc: str, preview_jpeg: bytes):
+            thought = str(action.get('thought', '')).strip()
+            msg = f"**🖥️ AI 視窗控制 步驟 {step}/{total}**：`{desc}`"
+            if thought:
+                msg += f"\n> {thought[:300]}"
+            try:
+                file = discord.File(io.BytesIO(preview_jpeg), filename=f"winai_step_{step}.jpg")
+                await interaction.followup.send(
+                    content=msg[:DISCORD_MAX_MESSAGE_LENGTH],
+                    file=file,
+                    ephemeral=private,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except Exception:
+                logger.warning("Failed to send /winai step %d update to Discord", step)
+
+        await interaction.edit_original_response(
+            content=f"🧪 **[實驗性] 開始執行 AI 視窗控制任務**（最多 {max_steps} 步，可隨時輸入 `/stop` 中止）：\n> {cleaned_task}",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+        winai_task = asyncio.create_task(
+            windows_ai_agent.run_window_ai_task(
+                cleaned_task,
+                request_ai_fn=request_ai_response,
+                api_keys=api_keys,
+                session=getattr(bot, '_http_session', None),
+                cooldowns=getattr(bot, '_ai_key_cooldowns', None),
+                max_steps=int(max_steps),
+                on_step=_on_winai_step,
+            )
+        )
+        bot._active_winai_task = winai_task
+        bot._active_winai_user_id = interaction.user.id
+        logger.info("AI Window Use started by admin=%s max_steps=%s task=%s", interaction.user.id, max_steps, cleaned_task)
+        try:
+            succeeded, summary, final_shot = await winai_task
+            prefix = "✅ **AI 視窗控制任務完成**" if succeeded else "⚠️ **AI 視窗控制未完成**"
+            final_msg = f"{prefix}\n{summary}"[:DISCORD_MAX_MESSAGE_LENGTH]
+            if final_shot:
+                final_file = discord.File(io.BytesIO(final_shot), filename="winai_final.jpg")
+                await interaction.followup.send(
+                    content=final_msg,
+                    file=final_file,
+                    ephemeral=private,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            else:
+                await interaction.followup.send(
+                    content=final_msg,
+                    ephemeral=private,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+        except asyncio.CancelledError:
+            logger.info("AI Window Use cancelled by /stop (admin=%s)", interaction.user.id)
+            await interaction.followup.send(
+                '🛑 **AI 視窗控制任務已中止。**',
+                ephemeral=private,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except Exception as error:
+            logger.exception("AI Window Use failed")
+            await interaction.followup.send(
+                f'❌ AI 視窗控制執行失敗：{error}',
+                ephemeral=private,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        finally:
+            if getattr(bot, '_active_winai_task', None) is winai_task:
+                bot._active_winai_task = None
+                bot._active_winai_user_id = None
+
+
     @bot.tree.command(name='stop', description='Stop your running AI request')
     async def stop_ai_app_command(interaction: discord.Interaction):
+        winai_task = getattr(bot, '_active_winai_task', None)
+        if _is_config_admin(interaction.user) and winai_task is not None and not winai_task.done():
+            winai_task.cancel()
+            logger.info("AI Window Use stop requested by admin=%s", interaction.user.id)
+            await interaction.response.send_message(
+                '已送出停止訊號，正在中止 AI 視窗控制任務。',
+                ephemeral=True,
+            )
+            return
+
         if not _is_feature_enabled('ai'):
             await interaction.response.send_message('Gemini AI 功能目前已由管理員關閉。', ephemeral=True)
             return
@@ -3666,7 +3820,7 @@ def main():
     async def on_message(message):
         bot_user_id = getattr(getattr(bot, 'user', None), 'id', None)
         if (
-            _is_feature_enabled('ai')
+            (_is_feature_enabled('ai') or _is_feature_enabled('window_ai'))
             and AI_API_KEY_CHANNEL_ID > 0
             and message.channel.id == AI_API_KEY_CHANNEL_ID
             and (message.author.id in AI_AUTHORIZED_USER_IDS or (bot_user_id is not None and message.author.id == bot_user_id))
@@ -3683,7 +3837,7 @@ def main():
     async def on_message_edit(before, after):
         bot_user_id = getattr(getattr(bot, 'user', None), 'id', None)
         if (
-            _is_feature_enabled('ai')
+            (_is_feature_enabled('ai') or _is_feature_enabled('window_ai'))
             and AI_API_KEY_CHANNEL_ID > 0
             and after.channel.id == AI_API_KEY_CHANNEL_ID
             and (after.author.id in AI_AUTHORIZED_USER_IDS or (bot_user_id is not None and after.author.id == bot_user_id))
