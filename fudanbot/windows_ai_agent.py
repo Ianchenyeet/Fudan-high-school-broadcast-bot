@@ -4,12 +4,14 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import ctypes.wintypes as wintypes
+import hashlib
 import inspect
 import io
 import json
 import os
 import re
 import time
+import webbrowser
 from typing import Awaitable, Callable
 
 from PIL import Image, ImageDraw, ImageGrab
@@ -156,10 +158,73 @@ def capture_screen_jpeg(max_width: int = 1280) -> tuple[bytes, int, int]:
         img = img.convert("RGB")
     if max_width > 0 and screen_w > max_width:
         scaled_h = max(1, round(screen_h * (max_width / screen_w)))
-        img = img.resize((max_width, scaled_h), Image.Resampling.LANCZOS)
+        img = img.resize((max_width, scaled_h), Image.Resampling.BILINEAR)
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=82, optimize=True)
+    img.save(buf, format="JPEG", quality=78, optimize=True)
     return buf.getvalue(), screen_w, screen_h
+
+
+def _screen_signature(jpeg_bytes: bytes) -> str:
+    """Compute a fast perceptual hash so unchanged consecutive screens are detected."""
+    img = Image.open(io.BytesIO(jpeg_bytes)).convert("L").resize((64, 36), Image.Resampling.BILINEAR)
+    return hashlib.blake2b(img.tobytes(), digest_size=8).hexdigest()
+
+
+def add_coordinate_grid(jpeg_bytes: bytes) -> bytes:
+    """Overlay a light 10x10 normalized coordinate grid (0..1000) for Gemini Vision accuracy."""
+    base = Image.open(io.BytesIO(jpeg_bytes)).convert("RGBA")
+    w, h = base.size
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    line_color = (255, 64, 64, 95)
+    pill_bg = (15, 23, 42, 185)
+    label_fg = (255, 255, 255, 240)
+
+    for pct in range(100, 1000, 100):
+        vx = round((pct / 1000.0) * (w - 1))
+        hy = round((pct / 1000.0) * (h - 1))
+        draw.line((vx, 0, vx, h - 1), fill=line_color, width=1)
+        draw.line((0, hy, w - 1, hy), fill=line_color, width=1)
+
+        label = str(pct)
+        draw.rectangle((vx + 2, 2, vx + 28, 15), fill=pill_bg)
+        draw.text((vx + 4, 3), label, fill=label_fg)
+        draw.rectangle((2, hy + 2, 28, hy + 15), fill=pill_bg)
+        draw.text((4, hy + 3), label, fill=label_fg)
+
+    combined = Image.alpha_composite(base, overlay).convert("RGB")
+    out = io.BytesIO()
+    combined.save(out, format="JPEG", quality=78, optimize=True)
+    return out.getvalue()
+
+
+def get_desktop_context(screen_w: int, screen_h: int) -> dict[str, object]:
+    """Read active window title and normalized cursor position on Windows."""
+    ctx: dict[str, object] = {"active_window": "", "cursor_x": None, "cursor_y": None}
+    if os.name != "nt":
+        return ctx
+    _ensure_dpi_aware()
+    user32 = ctypes.windll.user32
+    try:
+        hwnd = user32.GetForegroundWindow()
+        if hwnd:
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length > 0:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                ctx["active_window"] = buf.value.strip()
+    except Exception:
+        pass
+    try:
+        pt = wintypes.POINT()
+        if user32.GetCursorPos(ctypes.byref(pt)):
+            w = max(1, int(screen_w))
+            h = max(1, int(screen_h))
+            ctx["cursor_x"] = max(0, min(1000, round((pt.x / max(1, w - 1)) * 1000)))
+            ctx["cursor_y"] = max(0, min(1000, round((pt.y / max(1, h - 1)) * 1000)))
+    except Exception:
+        pass
+    return ctx
 
 
 def annotate_click(jpeg_bytes: bytes, norm_x: int | float, norm_y: int | float) -> bytes:
@@ -257,12 +322,38 @@ def _utf16_units(ch: str) -> list[int]:
     return [int.from_bytes(raw[i : i + 2], "little") for i in range(0, len(raw), 2)]
 
 
+def _press_hotkey(keys: str) -> None:
+    vks = parse_hotkey(keys)
+    events = [_INPUT(type=_INPUT_KEYBOARD, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk, dwFlags=0))) for vk in vks]
+    events.extend(
+        _INPUT(type=_INPUT_KEYBOARD, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk, dwFlags=_KEYEVENTF_KEYUP)))
+        for vk in reversed(vks)
+    )
+    _send_inputs(events)
+
+
+def _clear_focused_input() -> None:
+    _press_hotkey("ctrl+a")
+    time.sleep(0.04)
+    _press_hotkey("backspace")
+    time.sleep(0.04)
+
+
 def execute_action(action: dict, screen_w: int, screen_h: int) -> str:
     """Execute a single parsed GUI action on Windows and return a short summary."""
+    kind = str(action.get("action", "")).strip().lower()
+
+    if kind == "open_url":
+        url = str(action.get("url", "")).strip()
+        if not url.startswith(("http://", "https://")):
+            raise ValueError(f"Blocked invalid URL scheme (must be http/https): {url!r}")
+        if not webbrowser.open(url):
+            raise RuntimeError(f"Failed to open browser URL: {url}")
+        return f"open_url {url}"
+
     if os.name != "nt":
         raise RuntimeError("AI Window Use can only execute actions on Windows.")
     _ensure_dpi_aware()
-    kind = str(action.get("action", "")).strip().lower()
 
     if kind == "click":
         px, py = norm_to_screen(action.get("x", 500), action.get("y", 500), screen_w, screen_h)
@@ -277,6 +368,30 @@ def execute_action(action: dict, screen_w: int, screen_h: int) -> str:
             events.append(_INPUT(type=_INPUT_MOUSE, u=_INPUT_UNION(mi=_MOUSEINPUT(dwFlags=up_f))))
         _send_inputs(events)
         return f"{'double-' if double else ''}{button} click at ({px}, {py})"
+
+    if kind == "click_type":
+        px, py = norm_to_screen(action.get("x", 500), action.get("y", 500), screen_w, screen_h)
+        text = str(action.get("text", ""))
+        if not text:
+            raise ValueError("Missing non-empty 'text' for 'click_type' action.")
+        button = str(action.get("button", "left")).strip().lower()
+        double = bool(action.get("double", False))
+        down_f, up_f = _mouse_flags(button)
+        _move_cursor_abs(px, py, screen_w, screen_h)
+        events = []
+        for _ in range(2 if double else 1):
+            events.append(_INPUT(type=_INPUT_MOUSE, u=_INPUT_UNION(mi=_MOUSEINPUT(dwFlags=down_f))))
+            events.append(_INPUT(type=_INPUT_MOUSE, u=_INPUT_UNION(mi=_MOUSEINPUT(dwFlags=up_f))))
+        _send_inputs(events)
+        time.sleep(0.15)
+        if action.get("clear"):
+            _clear_focused_input()
+        _type_unicode_text(text)
+        if action.get("enter"):
+            _press_hotkey("enter")
+        preview = text if len(text) <= 32 else text[:29] + "..."
+        suffix = "+Enter" if action.get("enter") else ""
+        return f"click ({px}, {py}) & type {preview!r}{suffix}"
 
     if kind == "move":
         px, py = norm_to_screen(action.get("x", 500), action.get("y", 500), screen_w, screen_h)
@@ -301,19 +416,18 @@ def execute_action(action: dict, screen_w: int, screen_h: int) -> str:
         text = str(action.get("text", ""))
         if not text:
             raise ValueError("Missing non-empty 'text' for 'type' action.")
+        if action.get("clear"):
+            _clear_focused_input()
         _type_unicode_text(text)
+        if action.get("enter"):
+            _press_hotkey("enter")
         preview = text if len(text) <= 40 else text[:37] + "..."
-        return f"type {preview!r}"
+        suffix = "+Enter" if action.get("enter") else ""
+        return f"type {preview!r}{suffix}"
 
     if kind == "key":
         keys = str(action.get("keys", ""))
-        vks = parse_hotkey(keys)
-        events = [_INPUT(type=_INPUT_KEYBOARD, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk, dwFlags=0))) for vk in vks]
-        events.extend(
-            _INPUT(type=_INPUT_KEYBOARD, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk, dwFlags=_KEYEVENTF_KEYUP)))
-            for vk in reversed(vks)
-        )
-        _send_inputs(events)
+        _press_hotkey(keys)
         return f"press {keys!r}"
 
     if kind == "scroll":
@@ -359,33 +473,64 @@ def build_step_prompt(
     history: list[str],
     screen_w: int,
     screen_h: int,
+    *,
+    desktop_ctx: dict[str, object] | None = None,
+    notice: str = "",
 ) -> str:
     """Build the vision-action prompt for Gemini."""
-    hist_text = "\n".join(f"  {idx}. {item}" for idx, item in enumerate(history[-8:], start=max(1, len(history) - 7)))
+    start_idx = max(1, len(history) - 14)
+    hist_text = "\n".join(f"  {idx}. {item}" for idx, item in enumerate(history[-15:], start=start_idx))
     if not hist_text:
         hist_text = "  (none yet — this is step 1)"
+
+    ctx_lines = [f"Screen resolution: {screen_w}x{screen_h}"]
+    if desktop_ctx:
+        win_title = str(desktop_ctx.get("active_window") or "").strip()
+        cx = desktop_ctx.get("cursor_x")
+        cy = desktop_ctx.get("cursor_y")
+        if win_title:
+            ctx_lines.append(f"Active foreground window: {win_title}")
+        if cx is not None and cy is not None:
+            ctx_lines.append(f"Current cursor (0..1000): ({cx}, {cy})")
+    ctx_block = " | ".join(ctx_lines)
+    notice_block = f"\n[NOTICE]: {notice}\n" if notice else ""
+
     return (
-        "You are an automated Windows desktop operator helping the server administrator.\n"
+        "You are an expert Windows desktop automation operator helping the server administrator.\n"
         f"Goal: {task}\n"
-        f"Step: {step}/{max_steps} | Screen resolution: {screen_w}x{screen_h}\n"
-        f"Previous steps:\n{hist_text}\n\n"
-        "Look carefully at the attached current desktop screenshot.\n"
+        f"Step: {step}/{max_steps} | {ctx_block}\n"
+        f"Recent steps:\n{hist_text}\n"
+        f"{notice_block}\n"
+        "Look closely at the attached desktop screenshot. It has a subtle 0..1000 red coordinate grid overlaid at multiples of 100.\n"
         "Use NORMALIZED coordinates from 0 to 1000 for x (left=0, right=1000) and y (top=0, bottom=1000).\n"
-        "Reply with ONLY a single valid JSON object (no markdown prose outside JSON) using ONE of these shapes:\n"
+        "Reply with ONLY a single valid JSON object (no markdown outside JSON) using ONE of these shapes:\n"
         '1. {"thought": "short reason", "action": "click", "x": 500, "y": 500, "button": "left", "double": false}\n'
-        '2. {"thought": "short reason", "action": "move", "x": 500, "y": 500}\n'
-        '3. {"thought": "short reason", "action": "drag", "x": 200, "y": 200, "to_x": 600, "to_y": 200}\n'
-        '4. {"thought": "short reason", "action": "type", "text": "text to type"}\n'
-        '5. {"thought": "short reason", "action": "key", "keys": "ctrl+l"}\n'
+        '2. {"thought": "short reason", "action": "click_type", "x": 500, "y": 500, "text": "hello", "clear": false, "enter": true}\n'
+        '3. {"thought": "short reason", "action": "type", "text": "text to type", "clear": false, "enter": false}\n'
+        '4. {"thought": "short reason", "action": "key", "keys": "ctrl+l"}\n'
+        '5. {"thought": "short reason", "action": "open_url", "url": "https://..."}\n'
         '6. {"thought": "short reason", "action": "scroll", "x": 500, "y": 500, "delta": -3}\n'
-        '7. {"thought": "short reason", "action": "wait", "seconds": 1.5}\n'
-        '8. {"thought": "short reason", "action": "done", "summary": "what was accomplished"}\n'
-        '9. {"thought": "short reason", "action": "fail", "reason": "why it cannot be completed"}\n\n'
-        "Rules:\n"
+        '7. {"thought": "short reason", "action": "move", "x": 500, "y": 500}\n'
+        '8. {"thought": "short reason", "action": "drag", "x": 200, "y": 200, "to_x": 600, "to_y": 200}\n'
+        '9. {"thought": "short reason", "action": "wait", "seconds": 1.5}\n'
+        '10. {"thought": "short reason", "action": "done", "summary": "what was accomplished"}\n'
+        '11. {"thought": "short reason", "action": "fail", "reason": "why it cannot be completed"}\n\n'
+        "Efficiency & accuracy tips:\n"
+        "- Prefer 'click_type' (click + type + optional enter) over separate click and type steps.\n"
+        "- Prefer 'open_url' instead of clicking browser address bar + searching when opening a known website.\n"
+        "- Use 'double': true for desktop icons or Task Scheduler / Explorer list items that open on double-click.\n"
         "- Only return 'done' when the goal is visibly complete on screen.\n"
-        "- To focus a window or text box before typing, click it first (or press hotkeys like win, alt+tab).\n"
         "- Never attempt destructive OS actions (formatting drives, deleting system files, or shutting down)."
     )
+
+
+def _action_signature(action: dict) -> str:
+    kind = str(action.get("action", "")).strip().lower()
+    if kind in ("click", "click_type", "move", "scroll"):
+        x = round(float(action.get("x", -1)) / 5.0) * 5
+        y = round(float(action.get("y", -1)) / 5.0) * 5
+        return f"{kind}:{x},{y}:{action.get('text', '')}"
+    return f"{kind}:{action.get('keys', '')}:{action.get('text', '')}:{action.get('url', '')}"
 
 
 async def _maybe_await(res) -> None:
@@ -400,23 +545,64 @@ async def run_window_ai_task(
     api_keys: list[str],
     session,
     cooldowns: dict[str, float] | None,
-    max_steps: int = 10,
+    max_steps: int = 15,
     model: str | None = None,
     on_step: Callable[[int, int, dict, str, bytes], Awaitable[None] | None] | None = None,
     capture_fn: Callable[[], tuple[bytes, int, int]] | None = None,
     execute_fn: Callable[[dict, int, int], str] | None = None,
-    settle_seconds: float = 0.6,
+    settle_seconds: float = 0.5,
 ) -> tuple[bool, str, bytes | None]:
     """Run the iterative Gemini Vision -> Windows GUI action loop."""
     cap = capture_fn or capture_screen_jpeg
     exec_fn = execute_fn or execute_action
     history: list[str] = []
     last_shot: bytes | None = None
+    prev_screen_sig: str | None = None
+    prev_action_sig: str | None = None
+
+    try:
+        req_params = set(inspect.signature(request_ai_fn).parameters.keys())
+        accepts_varkw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in inspect.signature(request_ai_fn).parameters.values()
+        )
+    except Exception:
+        req_params = set()
+        accepts_varkw = True
 
     for step in range(1, max(1, int(max_steps)) + 1):
         jpeg_bytes, screen_w, screen_h = await asyncio.to_thread(cap)
         last_shot = jpeg_bytes
-        prompt = build_step_prompt(task, step, max_steps, history, screen_w, screen_h)
+        cur_screen_sig = await asyncio.to_thread(_screen_signature, jpeg_bytes)
+        desktop_ctx = await asyncio.to_thread(get_desktop_context, screen_w, screen_h)
+        try:
+            grid_jpeg = await asyncio.to_thread(add_coordinate_grid, jpeg_bytes)
+        except Exception:
+            grid_jpeg = jpeg_bytes
+
+        notices: list[str] = []
+        if prev_screen_sig is not None and cur_screen_sig == prev_screen_sig:
+            notices.append(
+                "The screen looks visually identical to the previous step. "
+                "Your last action may have missed focus or needed a double-click, hotkey, wait, or different coordinates."
+            )
+        notice_str = " ".join(notices)
+
+        prompt = build_step_prompt(
+            task,
+            step,
+            max_steps,
+            history,
+            screen_w,
+            screen_h,
+            desktop_ctx=desktop_ctx,
+            notice=notice_str,
+        )
+
+        ai_kwargs: dict = {}
+        if model and (accepts_varkw or "model" in req_params):
+            ai_kwargs["model"] = model
+        if accepts_varkw or "response_mime_type" in req_params:
+            ai_kwargs["response_mime_type"] = "application/json"
 
         action: dict | None = None
         last_parse_err: Exception | None = None
@@ -426,13 +612,12 @@ async def run_window_ai_task(
                 if attempt == 0
                 else prompt + "\n\nIMPORTANT: Your previous output was not valid JSON. Output ONLY raw JSON."
             )
-            ai_kwargs = {"model": model} if model else {}
             raw_reply = await request_ai_fn(
                 api_keys,
                 cur_prompt,
                 session=session,
                 cooldowns=cooldowns,
-                image_bytes=jpeg_bytes,
+                image_bytes=grid_jpeg,
                 image_mime_type="image/jpeg",
                 **ai_kwargs,
             )
@@ -452,8 +637,13 @@ async def run_window_ai_task(
             reason = str(action.get("reason") or action.get("thought") or "Task could not be completed.")
             return False, reason, last_shot
 
+        cur_action_sig = _action_signature(action)
+        repeated_hint = " [repeated same action]" if cur_action_sig == prev_action_sig else ""
+        prev_action_sig = cur_action_sig
+        prev_screen_sig = cur_screen_sig
+
         preview = jpeg_bytes
-        if kind in ("click", "move", "drag", "scroll") and "x" in action and "y" in action:
+        if kind in ("click", "click_type", "move", "drag", "scroll") and "x" in action and "y" in action:
             try:
                 preview = await asyncio.to_thread(annotate_click, jpeg_bytes, action["x"], action["y"])
             except Exception:
@@ -461,13 +651,15 @@ async def run_window_ai_task(
 
         desc = await asyncio.to_thread(exec_fn, action, screen_w, screen_h)
         thought = str(action.get("thought", "")).strip()
-        history.append(f"{desc}" + (f" ({thought})" if thought else ""))
+        history.append(f"{desc}{repeated_hint}" + (f" ({thought})" if thought else ""))
 
+        coros = []
         if on_step is not None:
-            await _maybe_await(on_step(step, max_steps, action, desc, preview))
-
+            coros.append(_maybe_await(on_step(step, max_steps, action, desc, preview)))
         if settle_seconds > 0:
-            await asyncio.sleep(settle_seconds)
+            coros.append(asyncio.sleep(settle_seconds))
+        if coros:
+            await asyncio.gather(*coros)
 
     try:
         last_shot, _, _ = await asyncio.to_thread(cap)

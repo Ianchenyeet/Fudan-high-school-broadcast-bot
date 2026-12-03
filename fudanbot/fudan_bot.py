@@ -362,6 +362,7 @@ async def request_ai_response(
     image_bytes: bytes | None = None,
     image_mime_type: str | None = None,
     model: str | None = None,
+    response_mime_type: str | None = None,
 ) -> str:
     selected_model = (model or '').strip() or AI_MODEL
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{selected_model}:generateContent"
@@ -381,6 +382,10 @@ async def request_ai_response(
             }
         })
 
+    request_body: dict = {'contents': [{'parts': request_parts}]}
+    if response_mime_type:
+        request_body['generationConfig'] = {'responseMimeType': response_mime_type}
+
     async def _execute_with_session(http_session: aiohttp.ClientSession) -> str:
         last_network_error: Exception | None = None
         total = len(ordered_keys)
@@ -390,7 +395,7 @@ async def request_ai_response(
                     async with http_session.post(
                         url,
                         headers={'x-goog-api-key': api_key},
-                        json={'contents': [{'parts': request_parts}]},
+                        json=request_body,
                     ) as response:
                         try:
                             payload = await response.json(content_type=None)
@@ -3742,19 +3747,40 @@ def main():
 
         windows_ai_agent = importlib.import_module('windows_ai_agent')
 
+        async def _send_winai_message(content: str, *, image_bytes: bytes | None = None, filename: str = "winai.jpg"):
+            safe_content = content[:DISCORD_MAX_MESSAGE_LENGTH]
+            kwargs: dict = {
+                'content': safe_content,
+                'ephemeral': private,
+                'allowed_mentions': discord.AllowedMentions.none(),
+            }
+            if image_bytes:
+                kwargs['file'] = discord.File(io.BytesIO(image_bytes), filename=filename)
+            try:
+                await interaction.followup.send(**kwargs)
+                return
+            except Exception:
+                if not private and interaction.channel is not None:
+                    try:
+                        ch_kwargs: dict = {
+                            'content': safe_content,
+                            'allowed_mentions': discord.AllowedMentions.none(),
+                        }
+                        if image_bytes:
+                            ch_kwargs['file'] = discord.File(io.BytesIO(image_bytes), filename=filename)
+                        await interaction.channel.send(**ch_kwargs)
+                        return
+                    except Exception:
+                        pass
+                raise
+
         async def _on_winai_step(step: int, total: int, action: dict, desc: str, preview_jpeg: bytes):
             thought = str(action.get('thought', '')).strip()
             msg = f"**🖥️ AI 視窗控制 步驟 {step}/{total}**：`{desc}`"
             if thought:
                 msg += f"\n> {thought[:300]}"
             try:
-                file = discord.File(io.BytesIO(preview_jpeg), filename=f"winai_step_{step}.jpg")
-                await interaction.followup.send(
-                    content=msg[:DISCORD_MAX_MESSAGE_LENGTH],
-                    file=file,
-                    ephemeral=private,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
+                await _send_winai_message(msg, image_bytes=preview_jpeg, filename=f"winai_step_{step}.jpg")
             except Exception:
                 logger.warning("Failed to send /winai step %d update to Discord", step)
 
@@ -3783,34 +3809,13 @@ def main():
             succeeded, summary, final_shot = await winai_task
             prefix = "✅ **AI 視窗控制任務完成**" if succeeded else "⚠️ **AI 視窗控制未完成**"
             final_msg = f"{prefix}\n{summary}"[:DISCORD_MAX_MESSAGE_LENGTH]
-            if final_shot:
-                final_file = discord.File(io.BytesIO(final_shot), filename="winai_final.jpg")
-                await interaction.followup.send(
-                    content=final_msg,
-                    file=final_file,
-                    ephemeral=private,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            else:
-                await interaction.followup.send(
-                    content=final_msg,
-                    ephemeral=private,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
+            await _send_winai_message(final_msg, image_bytes=final_shot, filename="winai_final.jpg")
         except asyncio.CancelledError:
             logger.info("AI Window Use cancelled by /stop (admin=%s)", interaction.user.id)
-            await interaction.followup.send(
-                '🛑 **AI 視窗控制任務已中止。**',
-                ephemeral=private,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+            await _send_winai_message('🛑 **AI 視窗控制任務已中止。**')
         except Exception as error:
             logger.exception("AI Window Use failed")
-            await interaction.followup.send(
-                f'❌ AI 視窗控制執行失敗：{error}',
-                ephemeral=private,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+            await _send_winai_message(f'❌ AI 視窗控制執行失敗：{error}')
         finally:
             if getattr(bot, '_active_winai_task', None) is winai_task:
                 bot._active_winai_task = None
@@ -3820,7 +3825,7 @@ def main():
     @bot.tree.command(name='winai', description='[實驗性/僅限管理員] 讓 AI 觀看桌面並操作 Windows 視窗')
     @app_commands.describe(
         task='要 AI 在電腦上執行的任務說明',
-        max_steps='最大操作步數（1～25，預設 10）',
+        max_steps='最大操作步數（1～50，預設 15）',
         model='指定使用的 Gemini 模型（留空則使用設定預設模型）',
         private='設為 True 僅自己可見步驟截圖（預設公開在當前頻道）',
     )
@@ -3828,7 +3833,7 @@ def main():
     async def winai_app_command(
         interaction: discord.Interaction,
         task: str,
-        max_steps: app_commands.Range[int, 1, 25] = 10,
+        max_steps: app_commands.Range[int, 1, 50] = 15,
         model: str = '',
         private: bool = False,
     ):
@@ -3844,14 +3849,14 @@ def main():
     @bot.tree.command(name='retry', description='[實驗性/僅限管理員] 重新執行上一次的 /winai 視窗控制任務')
     @app_commands.describe(
         model='（選填）改用不同的 Gemini 模型重試',
-        max_steps='（選填）覆蓋最大操作步數（1～25）',
+        max_steps='（選填）覆蓋最大操作步數（1～50）',
         private='（選填）覆蓋是否僅自己可見步驟截圖',
     )
     @app_commands.choices(model=_WINAI_MODEL_CHOICES)
     async def retry_winai_app_command(
         interaction: discord.Interaction,
         model: Optional[str] = None,
-        max_steps: Optional[app_commands.Range[int, 1, 25]] = None,
+        max_steps: Optional[app_commands.Range[int, 1, 50]] = None,
         private: Optional[bool] = None,
     ):
         if not _is_config_admin(interaction.user):
