@@ -1357,7 +1357,7 @@ async def wait_for_status_blue(row, timeout=8) -> bool:
             const c = color.toString().toLowerCase();
             return c.includes('rgb(0, 0, 255)') || c.includes('blue') || c.includes('#00f');
         }
-        const fonts = e.querySelectorAll('font[color]');
+        const fonts = e.querySelectorAll('td:nth-child(6) font[color], td:nth-child(7) font[color]');
         for (const f of fonts) {
             const c = (f.getAttribute('color') || '').toLowerCase();
             if (c === 'blue' || c === '#00f' || c === '#0000ff') return true;
@@ -1522,11 +1522,11 @@ async def extract_broadcast_text(
                             const c = color.toString().toLowerCase();
                             return c.includes('rgb(0, 0, 255)') || c.includes('blue') || c.includes('#00f');
                         }
-                        const scoped = e.querySelectorAll('td:nth-child(6), td:nth-child(7), td:nth-child(6) *, td:nth-child(7) *, font');
+                        const scoped = e.querySelectorAll('td:nth-child(6), td:nth-child(7), td:nth-child(6) *, td:nth-child(7) *');
                         for (const el of scoped) {
                             try {
                                 const txt = (el.textContent || '').trim();
-                                if (txt.includes('準時')) return txt;
+                                if (txt.includes('準時') && txt.length <= 20) return txt;
                             } catch (err) { continue; }
                         }
                         for (const el of scoped) {
