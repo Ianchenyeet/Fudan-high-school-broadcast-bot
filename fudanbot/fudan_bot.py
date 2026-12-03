@@ -2557,6 +2557,7 @@ def main():
     active_ai_requests: dict[int, asyncio.Task] = {}
     bot._active_winai_task = None
     bot._active_winai_user_id = None
+    bot._last_winai_params = None
     bot._started_at = time.monotonic()
     bot._started_wall = datetime.now()
     bot._last_broadcast_check = None
@@ -3671,32 +3672,25 @@ def main():
                 active_ai_requests.pop(interaction.user.id, None)
 
 
-    @bot.tree.command(name='winai', description='[實驗性/僅限管理員] 讓 AI 觀看桌面並操作 Windows 視窗')
-    @app_commands.describe(
-        task='要 AI 在電腦上執行的任務說明',
-        max_steps='最大操作步數（1～25，預設 10）',
-        model='指定使用的 Gemini 模型（留空則使用設定預設模型）',
-        private='設為 True 僅自己可見步驟截圖（預設公開在當前頻道）',
-    )
-    @app_commands.choices(
-        model=[
-            app_commands.Choice(name='預設模型 (config AI_MODEL)', value=''),
-            app_commands.Choice(name='gemini-3.5-flash-lite', value='gemini-3.5-flash-lite'),
-            app_commands.Choice(name='gemini-3.5-flash', value='gemini-3.5-flash'),
-            app_commands.Choice(name='gemini-2.5-flash', value='gemini-2.5-flash'),
-            app_commands.Choice(name='gemini-2.5-flash-lite', value='gemini-2.5-flash-lite'),
-            app_commands.Choice(name='gemini-2.5-pro', value='gemini-2.5-pro'),
-        ]
-    )
-    async def winai_app_command(
+    _WINAI_MODEL_CHOICES = [
+        app_commands.Choice(name='預設模型 (config AI_MODEL)', value=''),
+        app_commands.Choice(name='gemini-3.5-flash-lite', value='gemini-3.5-flash-lite'),
+        app_commands.Choice(name='gemini-3.5-flash', value='gemini-3.5-flash'),
+        app_commands.Choice(name='gemini-2.5-flash', value='gemini-2.5-flash'),
+        app_commands.Choice(name='gemini-2.5-flash-lite', value='gemini-2.5-flash-lite'),
+        app_commands.Choice(name='gemini-2.5-pro', value='gemini-2.5-pro'),
+    ]
+
+    async def _execute_winai(
         interaction: discord.Interaction,
+        *,
         task: str,
-        max_steps: app_commands.Range[int, 1, 25] = 10,
-        model: str = '',
-        private: bool = False,
+        max_steps: int,
+        model: str,
+        private: bool,
     ):
         if not _is_config_admin(interaction.user):
-            await interaction.response.send_message('僅設定中的管理員可使用 `/winai`。', ephemeral=True)
+            await interaction.response.send_message('僅設定中的管理員可使用此指令。', ephemeral=True)
             return
         if not _is_feature_enabled('window_ai'):
             await interaction.response.send_message(
@@ -3720,6 +3714,14 @@ def main():
         if not cleaned_task:
             await interaction.response.send_message('請提供要執行的任務說明。', ephemeral=True)
             return
+
+        cleaned_model = model.strip()
+        bot._last_winai_params = {
+            'task': cleaned_task,
+            'max_steps': int(max_steps),
+            'model': cleaned_model,
+            'private': bool(private),
+        }
 
         await interaction.response.defer(ephemeral=private)
         try:
@@ -3756,7 +3758,7 @@ def main():
             except Exception:
                 logger.warning("Failed to send /winai step %d update to Discord", step)
 
-        active_model = model.strip() or AI_MODEL
+        active_model = cleaned_model or AI_MODEL
         await interaction.edit_original_response(
             content=f"🧪 **[實驗性] 開始執行 AI 視窗控制任務**（模型：`{active_model}`，最多 {max_steps} 步，可隨時輸入 `/stop` 中止）：\n> {cleaned_task}",
             allowed_mentions=discord.AllowedMentions.none(),
@@ -3813,6 +3815,59 @@ def main():
             if getattr(bot, '_active_winai_task', None) is winai_task:
                 bot._active_winai_task = None
                 bot._active_winai_user_id = None
+
+
+    @bot.tree.command(name='winai', description='[實驗性/僅限管理員] 讓 AI 觀看桌面並操作 Windows 視窗')
+    @app_commands.describe(
+        task='要 AI 在電腦上執行的任務說明',
+        max_steps='最大操作步數（1～25，預設 10）',
+        model='指定使用的 Gemini 模型（留空則使用設定預設模型）',
+        private='設為 True 僅自己可見步驟截圖（預設公開在當前頻道）',
+    )
+    @app_commands.choices(model=_WINAI_MODEL_CHOICES)
+    async def winai_app_command(
+        interaction: discord.Interaction,
+        task: str,
+        max_steps: app_commands.Range[int, 1, 25] = 10,
+        model: str = '',
+        private: bool = False,
+    ):
+        await _execute_winai(
+            interaction,
+            task=task,
+            max_steps=int(max_steps),
+            model=model,
+            private=private,
+        )
+
+
+    @bot.tree.command(name='retry', description='[實驗性/僅限管理員] 重新執行上一次的 /winai 視窗控制任務')
+    @app_commands.describe(
+        model='（選填）改用不同的 Gemini 模型重試',
+        max_steps='（選填）覆蓋最大操作步數（1～25）',
+        private='（選填）覆蓋是否僅自己可見步驟截圖',
+    )
+    @app_commands.choices(model=_WINAI_MODEL_CHOICES)
+    async def retry_winai_app_command(
+        interaction: discord.Interaction,
+        model: Optional[str] = None,
+        max_steps: Optional[app_commands.Range[int, 1, 25]] = None,
+        private: Optional[bool] = None,
+    ):
+        if not _is_config_admin(interaction.user):
+            await interaction.response.send_message('僅設定中的管理員可使用 `/retry`。', ephemeral=True)
+            return
+        last_params = getattr(bot, '_last_winai_params', None)
+        if not last_params:
+            await interaction.response.send_message('目前沒有可重試的上一次 `/winai` 任務紀錄。', ephemeral=True)
+            return
+        await _execute_winai(
+            interaction,
+            task=last_params['task'],
+            max_steps=int(max_steps) if max_steps is not None else int(last_params['max_steps']),
+            model=model if model is not None else str(last_params.get('model', '')),
+            private=bool(private) if private is not None else bool(last_params.get('private', False)),
+        )
 
 
     @bot.tree.command(name='stop', description='Stop your running AI request')
