@@ -147,7 +147,7 @@ def norm_to_screen(norm_x: int | float, norm_y: int | float, screen_w: int, scre
     return px, py
 
 
-def capture_screen_jpeg(max_width: int = 1280) -> tuple[bytes, int, int]:
+def capture_screen_jpeg(max_width: int = 1920) -> tuple[bytes, int, int]:
     """Capture the primary Windows desktop and return (jpeg_bytes, screen_w, screen_h)."""
     if os.name != "nt":
         raise RuntimeError("AI Window Use requires a Windows host OS.")
@@ -160,7 +160,7 @@ def capture_screen_jpeg(max_width: int = 1280) -> tuple[bytes, int, int]:
         scaled_h = max(1, round(screen_h * (max_width / screen_w)))
         img = img.resize((max_width, scaled_h), Image.Resampling.BILINEAR)
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=78, optimize=True)
+    img.save(buf, format="JPEG", quality=85, optimize=True)
     return buf.getvalue(), screen_w, screen_h
 
 
@@ -170,32 +170,131 @@ def _screen_signature(jpeg_bytes: bytes) -> str:
     return hashlib.blake2b(img.tobytes(), digest_size=8).hexdigest()
 
 
-def add_coordinate_grid(jpeg_bytes: bytes) -> bytes:
-    """Overlay a light 10x10 normalized coordinate grid (0..1000) for Gemini Vision accuracy."""
+def add_coordinate_grid(
+    jpeg_bytes: bytes,
+    *,
+    prev_click: tuple[float, float] | None = None,
+    draw_minor: bool = True,
+) -> bytes:
+    """Overlay a 0..1000 coordinate grid (with 4-edge labels and optional PREV marker) for Gemini Vision."""
     base = Image.open(io.BytesIO(jpeg_bytes)).convert("RGBA")
     w, h = base.size
     overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
-    line_color = (255, 64, 64, 95)
+    minor_color = (255, 64, 64, 42)
+    major_color = (255, 64, 64, 105)
     pill_bg = (15, 23, 42, 185)
     label_fg = (255, 255, 255, 240)
+
+    if draw_minor:
+        for pct in range(50, 1000, 100):
+            vx = round((pct / 1000.0) * (w - 1))
+            hy = round((pct / 1000.0) * (h - 1))
+            draw.line((vx, 0, vx, h - 1), fill=minor_color, width=1)
+            draw.line((0, hy, w - 1, hy), fill=minor_color, width=1)
 
     for pct in range(100, 1000, 100):
         vx = round((pct / 1000.0) * (w - 1))
         hy = round((pct / 1000.0) * (h - 1))
-        draw.line((vx, 0, vx, h - 1), fill=line_color, width=1)
-        draw.line((0, hy, w - 1, hy), fill=line_color, width=1)
+        draw.line((vx, 0, vx, h - 1), fill=major_color, width=1)
+        draw.line((0, hy, w - 1, hy), fill=major_color, width=1)
 
         label = str(pct)
+        # Top & Bottom edges
         draw.rectangle((vx + 2, 2, vx + 28, 15), fill=pill_bg)
         draw.text((vx + 4, 3), label, fill=label_fg)
+        draw.rectangle((vx + 2, max(0, h - 16), vx + 28, max(0, h - 3)), fill=pill_bg)
+        draw.text((vx + 4, max(0, h - 15)), label, fill=label_fg)
+        # Left & Right edges
         draw.rectangle((2, hy + 2, 28, hy + 15), fill=pill_bg)
         draw.text((4, hy + 3), label, fill=label_fg)
+        draw.rectangle((max(0, w - 29), hy + 2, max(0, w - 3), hy + 15), fill=pill_bg)
+        draw.text((max(0, w - 27), hy + 3), label, fill=label_fg)
+
+    if prev_click is not None:
+        px, py = norm_to_screen(prev_click[0], prev_click[1], w, h)
+        cyan = (0, 229, 255, 235)
+        r = max(10, round(min(w, h) * 0.018))
+        draw.ellipse((px - r, py - r, px + r, py + r), outline=cyan, width=3)
+        draw.line((px - r - 5, py, px + r + 5, py), fill=cyan, width=2)
+        draw.line((px, py - r - 5, px, py + r + 5), fill=cyan, width=2)
+        bx = min(max(2, px + r + 4), max(2, w - 38))
+        by = max(2, min(h - 16, py - 8))
+        draw.rectangle((bx, by, bx + 34, by + 13), fill=(0, 80, 110, 220))
+        draw.text((bx + 3, by + 1), "PREV", fill=(224, 255, 255, 255))
 
     combined = Image.alpha_composite(base, overlay).convert("RGB")
     out = io.BytesIO()
-    combined.save(out, format="JPEG", quality=78, optimize=True)
+    combined.save(out, format="JPEG", quality=85, optimize=True)
     return out.getvalue()
+
+
+def map_zoom_to_global(
+    local_x: float,
+    local_y: float,
+    bounds: tuple[float, float, float, float],
+) -> tuple[float, float]:
+    """Map zoomed crop local (0..1000) coordinates back to global (0..1000) coordinates."""
+    x0, y0, x1, y1 = bounds
+    lx = max(0.0, min(1000.0, float(local_x)))
+    ly = max(0.0, min(1000.0, float(local_y)))
+    gx = x0 + (lx / 1000.0) * (x1 - x0)
+    gy = y0 + (ly / 1000.0) * (y1 - y0)
+    return max(0.0, min(1000.0, gx)), max(0.0, min(1000.0, gy))
+
+
+def crop_zoom_region(
+    jpeg_bytes: bytes,
+    norm_x: float,
+    norm_y: float,
+    *,
+    half_span: float = 120.0,
+    out_width: int = 640,
+) -> tuple[bytes, tuple[float, float, float, float]]:
+    """Crop a zoomed region around (norm_x, norm_y) and overlay a fine local 0..1000 grid."""
+    base = Image.open(io.BytesIO(jpeg_bytes)).convert("RGBA")
+    w, h = base.size
+    span = min(1000.0, max(40.0, float(half_span) * 2.0))
+    nx = max(0.0, min(1000.0, float(norm_x)))
+    ny = max(0.0, min(1000.0, float(norm_y)))
+
+    x0 = max(0.0, min(1000.0 - span, nx - span / 2.0))
+    y0 = max(0.0, min(1000.0 - span, ny - span / 2.0))
+    x1 = x0 + span
+    y1 = y0 + span
+
+    px0 = max(0, min(w - 2, round((x0 / 1000.0) * w)))
+    py0 = max(0, min(h - 2, round((y0 / 1000.0) * h)))
+    px1 = max(px0 + 2, min(w, round((x1 / 1000.0) * w)))
+    py1 = max(py0 + 2, min(h, round((y1 / 1000.0) * h)))
+
+    actual_bounds = (
+        (px0 / w) * 1000.0,
+        (py0 / h) * 1000.0,
+        (px1 / w) * 1000.0,
+        (py1 / h) * 1000.0,
+    )
+
+    cropped = base.crop((px0, py0, px1, py1))
+    cw, ch = cropped.size
+    if out_width > 0 and cw != out_width:
+        out_h = max(1, round(ch * (out_width / cw)))
+        cropped = cropped.resize((out_width, out_h), Image.Resampling.BILINEAR)
+
+    # Mark initial guess inside the crop in faint yellow so Gemini can see its first estimate
+    overlay = Image.new("RGBA", cropped.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    ax0, ay0, ax1, ay1 = actual_bounds
+    guess_lx = ((nx - ax0) / max(1e-6, ax1 - ax0)) * 1000.0
+    guess_ly = ((ny - ay0) / max(1e-6, ay1 - ay0)) * 1000.0
+    gx_px, gy_px = norm_to_screen(guess_lx, guess_ly, cropped.size[0], cropped.size[1])
+    draw.ellipse((gx_px - 6, gy_px - 6, gx_px + 6, gy_px + 6), outline=(250, 204, 21, 220), width=2)
+    cropped = Image.alpha_composite(cropped, overlay).convert("RGB")
+
+    buf = io.BytesIO()
+    cropped.save(buf, format="JPEG", quality=88, optimize=True)
+    gridded = add_coordinate_grid(buf.getvalue(), draw_minor=True)
+    return gridded, actual_bounds
 
 
 def get_desktop_context(screen_w: int, screen_h: int) -> dict[str, object]:
@@ -466,6 +565,42 @@ def parse_action_json(raw_text: str) -> dict:
     return data
 
 
+def parse_point_json(raw_text: str) -> tuple[float, float]:
+    """Extract numeric (x, y) coordinates (0..1000) from a zoom-refinement JSON reply."""
+    text = str(raw_text or "").strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.DOTALL | re.IGNORECASE)
+    if fence:
+        text = fence.group(1).strip()
+    else:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            text = text[start : end + 1]
+    data = json.loads(text)
+    if not isinstance(data, dict) or "x" not in data or "y" not in data:
+        raise ValueError("Refinement JSON must contain 'x' and 'y'.")
+    x = max(0.0, min(1000.0, float(data["x"])))
+    y = max(0.0, min(1000.0, float(data["y"])))
+    return x, y
+
+
+def build_zoom_refine_prompt(task: str, thought: str, target_desc: str = "") -> str:
+    """Build the zoomed-in Stage 2 coordinate refinement prompt."""
+    intent = f"Target action: {target_desc}\n" if target_desc else ""
+    if thought:
+        intent += f"Reason: {thought}\n"
+    return (
+        "You are refining a desktop mouse click coordinate using this ZOOMED-IN crop of the target area.\n"
+        f"Overall goal: {task}\n"
+        f"{intent}"
+        "The image shows ONLY the zoomed crop with a local 0..1000 red coordinate grid (labels on all 4 edges).\n"
+        "A small yellow circle marks your rough initial guess.\n"
+        "Look closely at the exact button, icon, link, checkbox, or text input center inside this zoomed image, "
+        "and return ONLY valid JSON with its precise local coordinates:\n"
+        '{"x": 500, "y": 500}'
+    )
+
+
 def build_step_prompt(
     task: str,
     step: int,
@@ -475,6 +610,7 @@ def build_step_prompt(
     screen_h: int,
     *,
     desktop_ctx: dict[str, object] | None = None,
+    prev_click: tuple[float, float] | None = None,
     notice: str = "",
 ) -> str:
     """Build the vision-action prompt for Gemini."""
@@ -492,6 +628,8 @@ def build_step_prompt(
             ctx_lines.append(f"Active foreground window: {win_title}")
         if cx is not None and cy is not None:
             ctx_lines.append(f"Current cursor (0..1000): ({cx}, {cy})")
+    if prev_click is not None:
+        ctx_lines.append(f"Cyan 'PREV' marker on screenshot = previous click at ({prev_click[0]:.0f}, {prev_click[1]:.0f})")
     ctx_block = " | ".join(ctx_lines)
     notice_block = f"\n[NOTICE]: {notice}\n" if notice else ""
 
@@ -501,7 +639,7 @@ def build_step_prompt(
         f"Step: {step}/{max_steps} | {ctx_block}\n"
         f"Recent steps:\n{hist_text}\n"
         f"{notice_block}\n"
-        "Look closely at the attached desktop screenshot. It has a subtle 0..1000 red coordinate grid overlaid at multiples of 100.\n"
+        "Look closely at the attached desktop screenshot. It has a 0..1000 red coordinate grid (major lines every 100 labeled on all 4 edges, faint minor lines every 50).\n"
         "Use NORMALIZED coordinates from 0 to 1000 for x (left=0, right=1000) and y (top=0, bottom=1000).\n"
         "Reply with ONLY a single valid JSON object (no markdown outside JSON) using ONE of these shapes:\n"
         '1. {"thought": "short reason", "action": "click", "x": 500, "y": 500, "button": "left", "double": false}\n'
@@ -518,6 +656,7 @@ def build_step_prompt(
         "Efficiency & accuracy tips:\n"
         "- Prefer 'click_type' (click + type + optional enter) over separate click and type steps.\n"
         "- Prefer 'open_url' instead of clicking browser address bar + searching when opening a known website.\n"
+        "- If a cyan 'PREV' marker is visible and the previous click missed or had no effect, adjust coordinates relative to that marker.\n"
         "- Use 'double': true for desktop icons or Task Scheduler / Explorer list items that open on double-click.\n"
         "- Only return 'done' when the goal is visibly complete on screen.\n"
         "- Never attempt destructive OS actions (formatting drives, deleting system files, or shutting down)."
@@ -551,6 +690,7 @@ async def run_window_ai_task(
     capture_fn: Callable[[], tuple[bytes, int, int]] | None = None,
     execute_fn: Callable[[dict, int, int], str] | None = None,
     settle_seconds: float = 0.5,
+    refine_clicks: bool = True,
 ) -> tuple[bool, str, bytes | None]:
     """Run the iterative Gemini Vision -> Windows GUI action loop."""
     cap = capture_fn or capture_screen_jpeg
@@ -559,6 +699,7 @@ async def run_window_ai_task(
     last_shot: bytes | None = None
     prev_screen_sig: str | None = None
     prev_action_sig: str | None = None
+    prev_click: tuple[float, float] | None = None
 
     try:
         req_params = set(inspect.signature(request_ai_fn).parameters.keys())
@@ -575,7 +716,7 @@ async def run_window_ai_task(
         cur_screen_sig = await asyncio.to_thread(_screen_signature, jpeg_bytes)
         desktop_ctx = await asyncio.to_thread(get_desktop_context, screen_w, screen_h)
         try:
-            grid_jpeg = await asyncio.to_thread(add_coordinate_grid, jpeg_bytes)
+            grid_jpeg = await asyncio.to_thread(add_coordinate_grid, jpeg_bytes, prev_click=prev_click)
         except Exception:
             grid_jpeg = jpeg_bytes
 
@@ -595,6 +736,7 @@ async def run_window_ai_task(
             screen_w,
             screen_h,
             desktop_ctx=desktop_ctx,
+            prev_click=prev_click,
             notice=notice_str,
         )
 
@@ -637,10 +779,50 @@ async def run_window_ai_task(
             reason = str(action.get("reason") or action.get("thought") or "Task could not be completed.")
             return False, reason, last_shot
 
+        # Stage 2 Zoom-and-Refine for click / click_type coordinates
+        if (
+            refine_clicks
+            and kind in ("click", "click_type")
+            and "x" in action
+            and "y" in action
+            and action.get("refine", True) is not False
+        ):
+            try:
+                orig_x = float(action["x"])
+                orig_y = float(action["y"])
+                zoom_jpeg, zoom_bounds = await asyncio.to_thread(crop_zoom_region, jpeg_bytes, orig_x, orig_y)
+                refine_prompt = build_zoom_refine_prompt(
+                    task,
+                    str(action.get("thought", "")).strip(),
+                    target_desc=f"{kind} at ({orig_x:.0f}, {orig_y:.0f})",
+                )
+                refine_reply = await request_ai_fn(
+                    api_keys,
+                    refine_prompt,
+                    session=session,
+                    cooldowns=cooldowns,
+                    image_bytes=zoom_jpeg,
+                    image_mime_type="image/jpeg",
+                    **ai_kwargs,
+                )
+                lx, ly = parse_point_json(refine_reply)
+                gx, gy = map_zoom_to_global(lx, ly, zoom_bounds)
+                action["x"] = round(gx, 1)
+                action["y"] = round(gy, 1)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
         cur_action_sig = _action_signature(action)
         repeated_hint = " [repeated same action]" if cur_action_sig == prev_action_sig else ""
         prev_action_sig = cur_action_sig
         prev_screen_sig = cur_screen_sig
+
+        if kind in ("click", "click_type") and "x" in action and "y" in action:
+            prev_click = (float(action["x"]), float(action["y"]))
+        else:
+            prev_click = None
 
         preview = jpeg_bytes
         if kind in ("click", "click_type", "move", "drag", "scroll") and "x" in action and "y" in action:
