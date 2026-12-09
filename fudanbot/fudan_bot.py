@@ -454,11 +454,20 @@ async def request_ai_response(
                         if not isinstance(content, dict):
                             raise RuntimeError("Gemini returned no response content.")
                         parts = content.get('parts', [])
-                        response_text = '\n'.join(
+                        answer_parts = [
                             part['text']
                             for part in parts
-                            if isinstance(part, dict) and isinstance(part.get('text'), str)
-                        ).strip()
+                            if isinstance(part, dict)
+                            and isinstance(part.get('text'), str)
+                            and not part.get('thought')
+                        ]
+                        if not answer_parts:
+                            answer_parts = [
+                                part['text']
+                                for part in parts
+                                if isinstance(part, dict) and isinstance(part.get('text'), str)
+                            ]
+                        response_text = '\n'.join(answer_parts).strip()
                         if not response_text:
                             raise RuntimeError("Gemini returned an empty response.")
                         cooldown_map.pop(api_key, None)
