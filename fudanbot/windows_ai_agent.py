@@ -147,7 +147,7 @@ def norm_to_screen(norm_x: int | float, norm_y: int | float, screen_w: int, scre
     return px, py
 
 
-def capture_screen_jpeg(max_width: int = 1920) -> tuple[bytes, int, int]:
+def capture_screen_jpeg(max_width: int = 1440) -> tuple[bytes, int, int]:
     """Capture the primary Windows desktop and return (jpeg_bytes, screen_w, screen_h)."""
     if os.name != "nt":
         raise RuntimeError("AI Window Use requires a Windows host OS.")
@@ -160,7 +160,7 @@ def capture_screen_jpeg(max_width: int = 1920) -> tuple[bytes, int, int]:
         scaled_h = max(1, round(screen_h * (max_width / screen_w)))
         img = img.resize((max_width, scaled_h), Image.Resampling.BILINEAR)
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=85, optimize=True)
+    img.save(buf, format="JPEG", quality=80, optimize=True)
     return buf.getvalue(), screen_w, screen_h
 
 
@@ -690,7 +690,7 @@ async def run_window_ai_task(
     capture_fn: Callable[[], tuple[bytes, int, int]] | None = None,
     execute_fn: Callable[[dict, int, int], str] | None = None,
     settle_seconds: float = 0.5,
-    refine_clicks: bool = True,
+    refine_clicks: str | bool = "smart",
 ) -> tuple[bool, str, bytes | None]:
     """Run the iterative Gemini Vision -> Windows GUI action loop."""
     cap = capture_fn or capture_screen_jpeg
@@ -720,8 +720,9 @@ async def run_window_ai_task(
         except Exception:
             grid_jpeg = jpeg_bytes
 
+        screen_unchanged = prev_screen_sig is not None and cur_screen_sig == prev_screen_sig
         notices: list[str] = []
-        if prev_screen_sig is not None and cur_screen_sig == prev_screen_sig:
+        if screen_unchanged:
             notices.append(
                 "The screen looks visually identical to the previous step. "
                 "Your last action may have missed focus or needed a double-click, hotkey, wait, or different coordinates."
@@ -745,6 +746,10 @@ async def run_window_ai_task(
             ai_kwargs["model"] = model
         if accepts_varkw or "response_mime_type" in req_params:
             ai_kwargs["response_mime_type"] = "application/json"
+        if accepts_varkw or "fast_thinking" in req_params:
+            ai_kwargs["fast_thinking"] = True
+        if accepts_varkw or "max_output_tokens" in req_params:
+            ai_kwargs["max_output_tokens"] = 300
 
         action: dict | None = None
         last_parse_err: Exception | None = None
@@ -780,8 +785,13 @@ async def run_window_ai_task(
             return False, reason, last_shot
 
         # Stage 2 Zoom-and-Refine for click / click_type coordinates
+        should_refine = (
+            refine_clicks in (True, "always")
+            or (refine_clicks == "smart" and (screen_unchanged or action.get("refine") is True))
+        )
         if (
-            refine_clicks
+            should_refine
+            and refine_clicks not in (False, "never")
             and kind in ("click", "click_type")
             and "x" in action
             and "y" in action

@@ -363,6 +363,8 @@ async def request_ai_response(
     image_mime_type: str | None = None,
     model: str | None = None,
     response_mime_type: str | None = None,
+    fast_thinking: bool = False,
+    max_output_tokens: int | None = None,
 ) -> str:
     selected_model = (model or '').strip() or AI_MODEL
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{selected_model}:generateContent"
@@ -383,12 +385,28 @@ async def request_ai_response(
         })
 
     request_body: dict = {'contents': [{'parts': request_parts}]}
-    if response_mime_type and not selected_model.lower().startswith('gemma-'):
-        request_body['generationConfig'] = {'responseMimeType': response_mime_type}
+    gen_cfg: dict = {}
+    lower_model = selected_model.lower()
+    if response_mime_type and not lower_model.startswith('gemma-'):
+        gen_cfg['responseMimeType'] = response_mime_type
+    if max_output_tokens is not None:
+        gen_cfg['maxOutputTokens'] = int(max_output_tokens)
+    if fast_thinking:
+        if lower_model.startswith('gemma-4') or lower_model.startswith('gemini-3'):
+            gen_cfg['thinkingConfig'] = {'thinkingLevel': 'MINIMAL'}
+        elif lower_model.startswith('gemini-2.5-pro'):
+            gen_cfg['thinkingConfig'] = {'thinkingBudget': 128}
+        elif lower_model.startswith('gemini-2.5-'):
+            gen_cfg['thinkingConfig'] = {'thinkingBudget': 0}
+    if gen_cfg:
+        request_body['generationConfig'] = gen_cfg
 
     async def _execute_with_session(http_session: aiohttp.ClientSession) -> str:
         last_network_error: Exception | None = None
         total = len(ordered_keys)
+        post_kwargs: dict = {}
+        if fast_thinking and isinstance(http_session, aiohttp.ClientSession):
+            post_kwargs['timeout'] = aiohttp.ClientTimeout(total=45)
         for key_index, api_key in enumerate(ordered_keys, start=1):
             for retry_attempt in range(len(AI_TRANSIENT_RETRY_DELAYS) + 1):
                 try:
@@ -396,6 +414,7 @@ async def request_ai_response(
                         url,
                         headers={'x-goog-api-key': api_key},
                         json=request_body,
+                        **post_kwargs,
                     ) as response:
                         try:
                             payload = await response.json(content_type=None)
@@ -3704,6 +3723,7 @@ def main():
         max_steps: int,
         model: str,
         private: bool,
+        precision: bool = False,
     ):
         if not _is_config_admin(interaction.user):
             await interaction.response.send_message('僅設定中的管理員可使用此指令。', ephemeral=True)
@@ -3737,6 +3757,7 @@ def main():
             'max_steps': int(max_steps),
             'model': cleaned_model,
             'private': bool(private),
+            'precision': bool(precision),
         }
 
         await interaction.response.defer(ephemeral=private)
@@ -3811,6 +3832,7 @@ def main():
                 max_steps=int(max_steps),
                 model=active_model,
                 on_step=_on_winai_step,
+                refine_clicks='always' if precision else 'smart',
             )
         )
         bot._active_winai_task = winai_task
@@ -3838,6 +3860,7 @@ def main():
         task='要 AI 在電腦上執行的任務說明',
         max_steps='最大操作步數（1～50，預設 15）',
         model='指定使用的 Gemini 模型（留空則使用設定預設模型）',
+        precision='設為 True 每次點擊都強制放大二次校準（較慢但更精準）；預設僅在點偏時自動放大校準',
         private='設為 True 僅自己可見步驟截圖（預設公開在當前頻道）',
     )
     @app_commands.choices(model=_WINAI_MODEL_CHOICES)
@@ -3846,6 +3869,7 @@ def main():
         task: str,
         max_steps: app_commands.Range[int, 1, 50] = 15,
         model: str = '',
+        precision: bool = False,
         private: bool = False,
     ):
         await _execute_winai(
@@ -3854,6 +3878,7 @@ def main():
             max_steps=int(max_steps),
             model=model,
             private=private,
+            precision=precision,
         )
 
 
@@ -3861,6 +3886,7 @@ def main():
     @app_commands.describe(
         model='（選填）改用不同的 Gemini 模型重試',
         max_steps='（選填）覆蓋最大操作步數（1～50）',
+        precision='（選填）是否每次點擊都強制放大二次校準',
         private='（選填）覆蓋是否僅自己可見步驟截圖',
     )
     @app_commands.choices(model=_WINAI_MODEL_CHOICES)
@@ -3868,6 +3894,7 @@ def main():
         interaction: discord.Interaction,
         model: Optional[str] = None,
         max_steps: Optional[app_commands.Range[int, 1, 50]] = None,
+        precision: Optional[bool] = None,
         private: Optional[bool] = None,
     ):
         if not _is_config_admin(interaction.user):
@@ -3883,6 +3910,7 @@ def main():
             max_steps=int(max_steps) if max_steps is not None else int(last_params['max_steps']),
             model=model if model is not None else str(last_params.get('model', '')),
             private=bool(private) if private is not None else bool(last_params.get('private', False)),
+            precision=bool(precision) if precision is not None else bool(last_params.get('precision', False)),
         )
 
 
