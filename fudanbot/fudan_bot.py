@@ -383,7 +383,7 @@ async def request_ai_response(
         })
 
     request_body: dict = {'contents': [{'parts': request_parts}]}
-    if response_mime_type:
+    if response_mime_type and not selected_model.lower().startswith('gemma-'):
         request_body['generationConfig'] = {'responseMimeType': response_mime_type}
 
     async def _execute_with_session(http_session: aiohttp.ClientSession) -> str:
@@ -3684,6 +3684,8 @@ def main():
         app_commands.Choice(name='gemini-2.5-flash', value='gemini-2.5-flash'),
         app_commands.Choice(name='gemini-2.5-flash-lite', value='gemini-2.5-flash-lite'),
         app_commands.Choice(name='gemini-2.5-pro', value='gemini-2.5-pro'),
+        app_commands.Choice(name='gemma-4-31b-it (Gemma 4 31B)', value='gemma-4-31b-it'),
+        app_commands.Choice(name='gemma-4-26b-a4b-it (Gemma 4 26B Fast)', value='gemma-4-26b-a4b-it'),
     ]
 
     async def _execute_winai(
