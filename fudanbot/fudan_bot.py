@@ -392,7 +392,7 @@ async def request_ai_response(
     if max_output_tokens is not None:
         gen_cfg['maxOutputTokens'] = int(max_output_tokens)
     if fast_thinking:
-        if lower_model.startswith('gemma-4') or lower_model.startswith('gemini-3'):
+        if lower_model.startswith(('gemma-4', 'gemini-3', 'gemini-4')):
             gen_cfg['thinkingConfig'] = {'thinkingLevel': 'MINIMAL'}
         elif lower_model.startswith('gemini-2.5-pro'):
             gen_cfg['thinkingConfig'] = {'thinkingBudget': 128}
@@ -3708,10 +3708,10 @@ def main():
     _WINAI_MODEL_CHOICES = [
         app_commands.Choice(name='預設模型 (config AI_MODEL)', value=''),
         app_commands.Choice(name='gemini-3.5-flash-lite', value='gemini-3.5-flash-lite'),
-        app_commands.Choice(name='gemini-3.5-flash', value='gemini-3.5-flash'),
-        app_commands.Choice(name='gemini-2.5-flash', value='gemini-2.5-flash'),
-        app_commands.Choice(name='gemini-2.5-flash-lite', value='gemini-2.5-flash-lite'),
-        app_commands.Choice(name='gemini-2.5-pro', value='gemini-2.5-pro'),
+        app_commands.Choice(name='gemini-3.8-flash', value='gemini-3.8-flash'),
+        app_commands.Choice(name='gemini-4-hydrogen (Fast)', value='gemini-4-hydrogen'),
+        app_commands.Choice(name='gemini-4-neon (Balanced)', value='gemini-4-neon'),
+        app_commands.Choice(name='gemini-4-carbon (Frontier)', value='gemini-4-carbon'),
         app_commands.Choice(name='gemma-4-31b-it (Gemma 4 31B)', value='gemma-4-31b-it'),
         app_commands.Choice(name='gemma-4-26b-a4b-it (Gemma 4 26B Fast)', value='gemma-4-26b-a4b-it'),
     ]
