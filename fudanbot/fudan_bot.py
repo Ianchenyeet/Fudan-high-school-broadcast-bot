@@ -361,6 +361,7 @@ async def request_ai_response(
     cooldowns: dict[str, float] | None = None,
     image_bytes: bytes | None = None,
     image_mime_type: str | None = None,
+    extra_images: list[tuple[bytes, str, str]] | None = None,
     model: str | None = None,
     response_mime_type: str | None = None,
     fast_thinking: bool = False,
@@ -375,7 +376,19 @@ async def request_ai_response(
         # All keys are currently cooling down; try them starting with the earliest expiry.
         ordered_keys = sorted(api_keys, key=lambda k: cooldown_map.get(k, 0.0))
 
-    request_parts: list[dict] = [{'text': prompt}]
+    request_parts: list[dict] = []
+    if extra_images:
+        for extra_bytes, extra_mime, extra_label in extra_images:
+            if extra_label:
+                request_parts.append({'text': extra_label})
+            if extra_bytes and extra_mime:
+                request_parts.append({
+                    'inline_data': {
+                        'mime_type': extra_mime,
+                        'data': base64.b64encode(extra_bytes).decode('ascii'),
+                    }
+                })
+    request_parts.append({'text': prompt})
     if image_bytes and image_mime_type:
         request_parts.append({
             'inline_data': {
@@ -392,7 +405,10 @@ async def request_ai_response(
     if max_output_tokens is not None:
         gen_cfg['maxOutputTokens'] = int(max_output_tokens)
     if fast_thinking:
-        if lower_model.startswith(('gemma-4', 'gemini-3', 'gemini-4')):
+        gen_cfg['temperature'] = 0.2
+        if lower_model.startswith('gemma-4'):
+            gen_cfg['thinkingConfig'] = {'thinkingLevel': 'MINIMAL', 'includeThoughts': False}
+        elif lower_model.startswith(('gemini-3', 'gemini-4')):
             gen_cfg['thinkingConfig'] = {'thinkingLevel': 'MINIMAL'}
         elif lower_model.startswith('gemini-2.5-pro'):
             gen_cfg['thinkingConfig'] = {'thinkingBudget': 128}
